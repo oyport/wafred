@@ -308,8 +308,7 @@ operator reads about, `chore`/`ci`/`style` are not.
 style as the sections above it — a short "why" per entry, not the commit
 subject. It is deliberately not generated from the commit log: a subject says
 what moved, and the notes have to say what was wrong and what it means for
-someone running the thing. `cliff.toml` is kept as a reference for grouping
-commits, but nothing here runs it against `CHANGELOG.md`: `make version` checks
+someone running the thing. `make version` checks
 that the section for the version in `Cargo.toml` exists and prints the commit
 subjects since the last tag for reference. It never writes the file.
 
@@ -388,8 +387,7 @@ fails on every query. Fix a shipped migration with a new, idempotent one
 
 The notes are the only place a user of a previous version finds out what
 changed between the release they are on and this one, which is why they are
-written rather than generated. `cliff.toml` is kept as the grouping reference
-and is never run against `CHANGELOG.md` (its own header says so).
+written by hand rather than generated from commit subjects.
 
 `web/package.json` pins `packageManager: npm@11.20.0`, which is the npm the
 Node 26.12.1 image ships, so CI and the Docker build use it as-is. A local Node

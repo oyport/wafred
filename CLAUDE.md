@@ -14,7 +14,7 @@ The workspace is a **hard fork** of upstream `pingap`: inherited crates are main
 
 The binary and every crate share one version, declared once in `[workspace.package]`; members inherit it with `version.workspace = true`. The internal `pingap-*` dependencies live in `[workspace.dependencies]`, so a member depends on a sibling with `{ workspace = true }`.
 
-**Bumping the version means editing two places in the root `Cargo.toml`**: `workspace.package.version`, and the `version = "..."` on each `pingap-*` entry in `[workspace.dependencies]` — cargo has no way to inherit the package version into a dependency requirement. `publish.sh` then publishes all crates at the new version in dependency order.
+**Bumping the version means editing two places in the root `Cargo.toml`**: `workspace.package.version`, and the `version = "..."` on each `pingap-*` entry in `[workspace.dependencies]` — cargo has no way to inherit the package version into a dependency requirement (use `make bump V=x.y.z` / `scripts/bump-version.sh`).
 
 ## Common commands
 

@@ -57,12 +57,9 @@ README.md
 README_zh.md
 Makefile
 bacon.toml
-cliff.toml
 clippy.toml
 typos.toml
-publish.sh
 install.sh
-pingap.service
 wafred.service
 docker-compose.yml
 Dockerfile
