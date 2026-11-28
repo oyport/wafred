@@ -264,12 +264,17 @@ check-version:
 # Static consistency checks for docs and agent prompts: frontmatter, model
 # names, cross references, markdown links. No toolchain deps, runs anywhere.
 # Not in GUARDED: touches no cargo artifacts, so the disk guard is pointless.
-check-docs: check-api-docs
+check-docs: check-api-docs check-brand
 	./scripts/check-docs-prompts.sh
+
+# Brand & license guard: ensures upstream syncs do not regress WAFred brand
+# identifiers, license/attribution files, or Dockerfile workspace coverage.
+check-brand:
+	./scripts/check-brand.sh
 
 # Every axum route must have a `### METHOD /path` section in docs/api.md.
 # Pure static check: no toolchain, no network.
 check-api-docs:
 	python3 ./scripts/check-api-docs.py
 
-.PHONY: check-docs check-api-docs
+.PHONY: check-docs check-api-docs check-brand
