@@ -30,7 +30,7 @@ fail() { echo "FAIL: $*"; errors=$((errors + 1)); }
 # .codebuddy/** keeps prompts and rules consistent.
 default_scope() {
   printf '%s\n' \
-    CLAUDE.md CODEBUDDY.md README.md README_zh.md UPSTREAM.md CONTRIBUTING.md \
+    CLAUDE.md CODEBUDDY.md PROJECT_MEMORY.md README.md README_zh.md UPSTREAM.md CONTRIBUTING.md \
     examples/README.md \
     $(find .codebuddy docs -name '*.md' 2>/dev/null | sort)
 }

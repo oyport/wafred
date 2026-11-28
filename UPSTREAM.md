@@ -6,7 +6,7 @@ WAFred 是独立维护、保持独立品牌特性的项目，基于 Apache-2.0 �
 1. **产品功能上游（`pingwaf-upstream` → `https://github.com/shuaiZend/PingWAF.git`）**：**持续跟进并同步**上游新功能、规则增强与安全修复；但每次同步必须严格保持 WAFred 独立品牌、独立命名空间（`wafred` / `wafred-*` / `WAFRED_*` / `/_wafred/*` / `__wafred_clearance` / `WAFRED-*`）、独立发布版本号（`1.0.x`）与本地安全/部署策略，禁止品牌回退。
 2. **代理底座技术上游（`pingap-upstream` → `https://github.com/vicanso/pingap.git`）**：PingWAF 本身包含从 `vicanso/pingap` 硬分叉并深度改造的 `pingap-*` 代理层（与上游无共同 git 祖先）；WAFred 对 `pingap-upstream` 实行**按需人工移植**安全修复与高价值能力，不直接 `git merge`。
 
-来源版权、许可与致谢完整保留在本仓库，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。本文档说明代码来源、模块边界、双上游同步流程与测试归属。
+来源版权、许可与致谢完整保留在本仓库，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。本文档说明代码来源、模块边界、双上游同步流程与测试归属；项目全量盘点、清理记录与接手手册见 [PROJECT_MEMORY.md](./PROJECT_MEMORY.md)。
 
 ## Pingora 归属
 
