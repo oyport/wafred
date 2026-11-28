@@ -56,8 +56,8 @@ make sweep               # drop incremental caches + stale intermediates
 # Web admin assets (rust-embed'd into the binary at build time)
 make build-web           # cd web && npm ci && npm run build, then cp dist ../
 
-# Pre-commit hook (runs `make lint`)
-make hooks               # cp hooks/* .git/hooks/
+# Pre-commit hook (installs scripts/hooks/pre-commit)
+make hooks               # cp scripts/hooks/pre-commit .git/hooks/pre-commit
 ```
 
 Bacon shortcuts: `bacon` (check), `bacon clippy-all`, `bacon test`, `bacon test -- some::path`, `bacon nextest`, `bacon doc-open`.
@@ -152,7 +152,7 @@ CLI flags worth knowing: `-c/--conf <url>`, `-d/--daemon`, `-u/--upgrade` (hot u
 
 - `clippy.toml` denies unwrap outside tests, sets `cognitive-complexity-threshold = 10`, and pins `msrv = "1.96.0"`. The root `Cargo.toml` adds `unwrap_used = "deny"`.
 - CI runs `cargo clippy --features=full --all-targets --all -- --deny=warnings` plus `typos`, and lints the agent-only target separately (`--bin wafred-agent --features full,edge`) because `required-features` keeps `--all-targets` from building it. Run `make lint` before pushing.
-- The git pre-commit hook (installed via `make hooks`) just runs `make lint`.
+- The git pre-commit hook (`scripts/hooks/pre-commit`, installed via `make hooks`) blocks committing `.codebuddy/` and flags high-signal secrets; run `make lint` before pushing.
 - `typos.toml` excludes `*.md` and `*.toml` from the spell check — typos in those file types will not be caught by `make lint`.
 
 ## Defect discovery & similar-issue sweep

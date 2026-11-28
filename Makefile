@@ -205,7 +205,7 @@ publish:
 	cargo publish --registry crates-io --no-verify
 
 hooks:
-	cp hooks/* .git/hooks/
+	mkdir -p .git/hooks && cp scripts/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 
 # CHANGELOG.md is written by hand, one section per release, in the same style
 # as the ones above it: a short "why" per entry, not the commit subjects. It is

@@ -40,7 +40,6 @@ asset/
 icons/
 examples/
 packaging/
-hooks/
 scripts/
 benches/nginx.conf
 benches/pingap.toml
