@@ -41,9 +41,6 @@ icons/
 examples/
 packaging/
 scripts/
-benches/nginx.conf
-benches/pingap.toml
-benches/README.md
 
 # ─── 顶层 Markdown / 配置（构建不需要）─────────────────────────────────────
 CHANGELOG.md
