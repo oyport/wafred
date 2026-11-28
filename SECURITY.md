@@ -58,8 +58,10 @@ pursue legal action for good-faith research conducted under this policy.
 
 ## Supported Versions
 
-WAFred shares its version lineage with [pingap](https://github.com/vicanso/pingap),
-from which it inherits the proxy data plane.
+WAFred maintains its own `1.0.x` release line independently of upstream
+[PingWAF](https://github.com/shuaiZend/PingWAF) and
+[pingap](https://github.com/vicanso/pingap), while inheriting the proxy data
+plane from `pingap`.
 
 | Version | Status | Receives security fixes |
 | --- | --- | --- |
