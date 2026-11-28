@@ -83,10 +83,11 @@ COPY wafred-server/Cargo.toml wafred-server/
 COPY wafred-agent/Cargo.toml wafred-agent/
 COPY wafred-waf/Cargo.toml wafred-waf/
 COPY wafred-challenge/Cargo.toml wafred-challenge/
+COPY wafred-tunnel/Cargo.toml wafred-tunnel/
 
 # Dummy sources so the dependency warm-up below can resolve every manifest
 # (bench targets must exist at parse time — see Dockerfile for the full list).
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "fn main() {}" > src/edge_main.rs \
     && mkdir -p benches && echo "fn main() {}" > benches/bench.rs \
     && for dir in pingap-core pingap-util pingap-config pingap-cache \
        pingap-certificate pingap-discovery pingap-health pingap-location \
@@ -95,9 +96,11 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
        pingap-imageoptim pingap-webhook wafred-profiler wafred-system \
        wafred-server \
        wafred-agent \
-       wafred-waf wafred-challenge; do \
+       wafred-waf wafred-challenge wafred-tunnel; do \
        mkdir -p "$dir/src" && echo "" > "$dir/src/lib.rs"; \
     done \
+    && echo "fn main() {}" > wafred-tunnel/src/main.rs \
+    && mkdir -p wafred-tunnel/tests && echo "" > wafred-tunnel/tests/data_path.rs \
     && for bench_dir in pingap-core pingap-cache pingap-util pingap-location \
        pingap-logger pingap-proxy pingap-upstream; do \
        mkdir -p "$bench_dir/benches" && echo "fn main() {}" > "$bench_dir/benches/bench.rs"; \
@@ -145,6 +148,7 @@ COPY wafred-server/ wafred-server/
 COPY wafred-agent/ wafred-agent/
 COPY wafred-waf/ wafred-waf/
 COPY wafred-challenge/ wafred-challenge/
+COPY wafred-tunnel/ wafred-tunnel/
 
 COPY --from=frontend-builder /app/web/dist/ web/dist/
 

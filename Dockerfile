@@ -69,7 +69,7 @@ WORKDIR /app
 # 2b.【关键修复】预热前必须拷入：
 #     - build.rs（根 Cargo.toml 声明 build = "build.rs"，缺失会导致预热 cargo build 立即失败）
 #     - wafred-proto/proto/（wafred-proto/build.rs 需要 control_plane.proto 生成 gRPC stub）
-#     - 根 Cargo.toml/lock + 全部 25 个成员的 Cargo.toml
+#     - 根 Cargo.toml/lock + 全部 27 个成员的 Cargo.toml
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY .cargo/ .cargo/
 COPY wafred-proto/proto/ wafred-proto/proto/
@@ -101,13 +101,14 @@ COPY wafred-server/Cargo.toml wafred-server/
 COPY wafred-agent/Cargo.toml wafred-agent/
 COPY wafred-waf/Cargo.toml wafred-waf/
 COPY wafred-challenge/Cargo.toml wafred-challenge/
+COPY wafred-tunnel/Cargo.toml wafred-tunnel/
 
 # 2c. 创建 dummy 源文件，让 cargo 能通过 manifest 解析并编译第三方依赖
 #     benches/bench.rs 是根 Cargo.toml 的 [[bench]] target，manifest 解析期必须存在；
 #     pingap-{core,cache,util,location,logger,proxy,upstream} 这 7 个成员 crate 也声明了
 #     [[bench]] name = "bench"，即使 cargo build 不构建 bench target，manifest 解析期
 #     仍要求各自 benches/bench.rs 存在，否则整个预热构建直接失败
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "fn main() {}" > src/edge_main.rs \
     && mkdir -p benches && echo "fn main() {}" > benches/bench.rs \
     && for dir in pingap-core pingap-util pingap-config pingap-cache \
        pingap-certificate pingap-discovery pingap-health pingap-location \
@@ -116,9 +117,11 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
        pingap-imageoptim pingap-webhook wafred-profiler wafred-system \
        wafred-server \
        wafred-agent \
-       wafred-waf wafred-challenge; do \
+       wafred-waf wafred-challenge wafred-tunnel; do \
        mkdir -p "$dir/src" && echo "" > "$dir/src/lib.rs"; \
     done \
+    && echo "fn main() {}" > wafred-tunnel/src/main.rs \
+    && mkdir -p wafred-tunnel/tests && echo "" > wafred-tunnel/tests/data_path.rs \
     && for bench_dir in pingap-core pingap-cache pingap-util pingap-location \
        pingap-logger pingap-proxy pingap-upstream; do \
        mkdir -p "$bench_dir/benches" && echo "fn main() {}" > "$bench_dir/benches/bench.rs"; \
@@ -168,6 +171,7 @@ COPY wafred-server/ wafred-server/
 COPY wafred-agent/ wafred-agent/
 COPY wafred-waf/ wafred-waf/
 COPY wafred-challenge/ wafred-challenge/
+COPY wafred-tunnel/ wafred-tunnel/
 
 # 2f. 前端产物（供 wafred-server/src/frontend.rs 的 rust-embed #[folder = "../web/dist/"]）
 COPY --from=frontend-builder /app/web/dist/ web/dist/
