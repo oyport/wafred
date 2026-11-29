@@ -73,6 +73,10 @@ pub struct UpdateChallengeRequest {
     /// Solution submissions accepted per host+IP per 60-second window.
     #[serde(default)]
     pub verify_limit_per_min: Option<i32>,
+    /// When `true`, challenge parameters (except per-site `under_attack_mode`)
+    /// inherit from global defaults.
+    #[serde(default)]
+    pub inherit_global: Option<bool>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -93,7 +97,13 @@ async fn get_challenge(
     load_site_read(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    Ok(Json(row))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_challenge(Some(row), &globals)
+            .ok_or_else(|| {
+                ApiError::Internal("challenge settings missing".into())
+            })?;
+    Ok(Json(resolved))
 }
 
 /// `PUT /api/v1/sites/{site_id}/challenge`
@@ -107,13 +117,54 @@ async fn update_challenge(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    // The current row is kept for cross-field validation: a partial update
-    // must be checked against the values it does not touch.
-    let existing = row.clone();
+    let was_inherit = row.inherit_global;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let g = globals.parsed_challenge();
+
+    // Toggling `under_attack_mode` alone is a per-site emergency action and
+    // must NOT detach global challenge parameter inheritance.
+    let has_policy_edit = payload.default_level.is_some()
+        || payload.clearance_duration_secs.is_some()
+        || payload.rate_threshold.is_some()
+        || payload.exempt_paths.is_some()
+        || payload.browser_integrity_check.is_some()
+        || payload.tls_fingerprint_check.is_some()
+        || payload.base_difficulty.is_some()
+        || payload.max_difficulty.is_some()
+        || payload.issue_limit_per_min.is_some()
+        || payload.verify_limit_per_min.is_some()
+        || (payload.enabled.is_some() && payload.under_attack_mode.is_none());
+    let target_inherit = match payload.inherit_global {
+        Some(flag) => flag,
+        None if has_policy_edit => false,
+        None => was_inherit,
+    };
+
+    // The effective baseline is kept for cross-field validation: a partial
+    // update must be checked against the values it does not touch.
+    let effective_base_diff = if was_inherit {
+        g.base_difficulty
+    } else {
+        row.base_difficulty
+    };
+    let effective_max_diff = if was_inherit {
+        g.max_difficulty
+    } else {
+        row.max_difficulty
+    };
     let mut active: challenge_settings::ActiveModel = row.into();
+    if was_inherit && !target_inherit {
+        crate::api::global_policies::apply_challenge_defaults_to_active(
+            &mut active,
+            &g,
+        );
+    }
+    active.inherit_global = Set(target_inherit);
 
     if let Some(enabled) = payload.enabled {
-        active.enabled = Set(enabled);
+        if !target_inherit {
+            active.enabled = Set(enabled);
+        }
     }
     if let Some(uam) = payload.under_attack_mode {
         active.under_attack_mode = Set(uam);
@@ -121,7 +172,7 @@ async fn update_challenge(
         // engine short-circuits to Pass when `enabled` is false, so turning
         // the banner on forces the gate on. Turning it off leaves `enabled`
         // alone — the operator may still want plain CC protection.
-        if uam {
+        if uam && !target_inherit {
             active.enabled = Set(true);
         }
     }
@@ -169,8 +220,8 @@ async fn update_challenge(
     }
     if payload.base_difficulty.is_some() || payload.max_difficulty.is_some() {
         validate_difficulty_pair(
-            payload.base_difficulty.unwrap_or(existing.base_difficulty),
-            payload.max_difficulty.unwrap_or(existing.max_difficulty),
+            payload.base_difficulty.unwrap_or(effective_base_diff),
+            payload.max_difficulty.unwrap_or(effective_max_diff),
         )?;
     }
     if let Some(limit) = payload.issue_limit_per_min {
@@ -188,7 +239,12 @@ async fn update_challenge(
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(updated))
+    let resolved =
+        crate::api::global_policies::resolve_challenge(Some(updated), &globals)
+            .ok_or_else(|| {
+                ApiError::Internal("challenge settings missing".into())
+            })?;
+    Ok(Json(resolved))
 }
 
 /// Smallest proof-of-work difficulty the API accepts. Below this the work is
@@ -204,7 +260,10 @@ const MIN_LIMIT_PER_MIN: i32 = 1;
 const MAX_LIMIT_PER_MIN: i32 = 1_000_000;
 
 /// Validates one difficulty setting.
-fn validate_difficulty(field: &str, value: i32) -> Result<(), ApiError> {
+pub(crate) fn validate_difficulty(
+    field: &str,
+    value: i32,
+) -> Result<(), ApiError> {
     if !(MIN_DIFFICULTY..=MAX_DIFFICULTY).contains(&value) {
         return Err(ApiError::BadRequest(format!(
             "{field} must be between {MIN_DIFFICULTY} and {MAX_DIFFICULTY}"
@@ -216,7 +275,10 @@ fn validate_difficulty(field: &str, value: i32) -> Result<(), ApiError> {
 /// Validates the adaptive range as a pair. A max below the base would make the
 /// adaptive step meaningless, so the two are checked together against the
 /// values the update leaves in place.
-fn validate_difficulty_pair(base: i32, max: i32) -> Result<(), ApiError> {
+pub(crate) fn validate_difficulty_pair(
+    base: i32,
+    max: i32,
+) -> Result<(), ApiError> {
     if max < base {
         return Err(ApiError::BadRequest(format!(
             "max_difficulty ({max}) must be greater than or equal to base_difficulty ({base})"
@@ -226,7 +288,10 @@ fn validate_difficulty_pair(base: i32, max: i32) -> Result<(), ApiError> {
 }
 
 /// Validates one per-minute per-IP limit.
-fn validate_limit_per_min(field: &str, value: i32) -> Result<(), ApiError> {
+pub(crate) fn validate_limit_per_min(
+    field: &str,
+    value: i32,
+) -> Result<(), ApiError> {
     if !(MIN_LIMIT_PER_MIN..=MAX_LIMIT_PER_MIN).contains(&value) {
         return Err(ApiError::BadRequest(format!(
             "{field} must be between {MIN_LIMIT_PER_MIN} and {MAX_LIMIT_PER_MIN}"
@@ -246,7 +311,9 @@ const MAX_EXEMPT_PATH_LEN: usize = 512;
 /// Entries are trimmed and blanks dropped; each remaining entry must start
 /// with `/`, contain no whitespace or control characters, and fit the
 /// per-entry and per-list size caps.
-fn validate_exempt_paths(paths: &[String]) -> Result<Vec<String>, ApiError> {
+pub(crate) fn validate_exempt_paths(
+    paths: &[String],
+) -> Result<Vec<String>, ApiError> {
     if paths.len() > MAX_EXEMPT_PATHS {
         return Err(ApiError::BadRequest(format!(
             "exempt_paths accepts at most {MAX_EXEMPT_PATHS} entries"
@@ -307,6 +374,7 @@ async fn find_or_create(
         max_difficulty: Set(24),
         issue_limit_per_min: Set(120),
         verify_limit_per_min: Set(300),
+        inherit_global: Set(false),
         updated_at: Set(now),
     }
     .insert(&state.db)

@@ -893,6 +893,8 @@ message GeoConfig {
   // Empty = the whole site.
   string path = 7;
   PathMatchType match_type = 8;
+  // IPs / CIDRs exempt from the geo + ASN restriction.
+  repeated string exempt_ips = 9;
 }
 
 message CacheRule {

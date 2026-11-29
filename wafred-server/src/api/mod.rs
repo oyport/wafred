@@ -25,6 +25,7 @@ pub mod defense;
 pub mod error;
 pub mod error_pages;
 pub mod geo;
+pub mod global_policies;
 pub mod ip_groups;
 pub mod ip_rules;
 pub mod keys;
@@ -211,6 +212,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ip_groups::routes())
         .merge(blocked_ips::routes())
         .merge(geo::routes())
+        .merge(global_policies::routes())
         .merge(bot::routes())
         .merge(challenge::routes())
         .merge(waf_settings::routes())

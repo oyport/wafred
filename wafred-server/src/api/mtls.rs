@@ -280,6 +280,7 @@ async fn site_ssl_row(
         always_use_https: Set(false),
         http1_enabled: Set(true),
         http2_enabled: Set(true),
+        tls_policy_inherit_global: Set(false),
         created_at: Set(Utc::now()),
     };
     Ok(active.insert(&state.db).await?)

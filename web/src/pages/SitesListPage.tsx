@@ -13,6 +13,7 @@ import {
   X,
   Warning,
   CopySimple,
+  GlobeHemisphereWest,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
 import { Card, CardBody } from '@/components/ui/Card'
@@ -29,6 +30,8 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
+import { globalPoliciesApi, globalPolicyKeys } from '@/api/globalPolicies'
+import { PillMultiSelect } from '@/components/ui/MultiSelect'
 import { ApiError } from '@/api/client'
 import {
   isDomainConflictError,
@@ -42,12 +45,14 @@ import {
   formatDateTimeWithZone,
   formatNumber,
 } from '@/lib/format'
-import type {
-  CloneSiteRequest,
-  CreateSiteRequest,
-  Site,
-  SiteStatus,
-  UpdateSiteRequest,
+import {
+  ALL_GLOBAL_POLICY_SECTIONS,
+  type CloneSiteRequest,
+  type CreateSiteRequest,
+  type GlobalPolicySection,
+  type Site,
+  type SiteStatus,
+  type UpdateSiteRequest,
 } from '@/api/types'
 
 const STATUS_TONE: Record<SiteStatus, BadgeTone> = {
@@ -117,6 +122,11 @@ export function SitesListPage() {
   const [pendingBatchToggle, setPendingBatchToggle] = useState<
     'pause' | 'resume' | null
   >(null)
+  const [batchPolicyOpen, setBatchPolicyOpen] = useState(false)
+  const [batchPolicySections, setBatchPolicySections] = useState<
+    GlobalPolicySection[]
+  >([...ALL_GLOBAL_POLICY_SECTIONS])
+  const [batchPolicyInherit, setBatchPolicyInherit] = useState(true)
   const [pendingDelete, setPendingDelete] = useState<Site | null>(null)
   const [pendingToggle, setPendingToggle] = useState<Site | null>(null)
   // Mobile card list pages client-side; the desktop table keeps its own pager.
@@ -235,6 +245,25 @@ export function SitesListPage() {
     setPendingBatchDelete(false)
     void runBatch('delete', rows, (s) => sitesApi.delete(s.id))
   }
+
+  const applyBatchPolicies = useMutation({
+    mutationFn: () =>
+      globalPoliciesApi.applyInherit({
+        site_ids: selectedIds,
+        sections: batchPolicySections,
+        inherit: batchPolicyInherit,
+      }),
+    onSuccess: (res) => {
+      toast.success(
+        t('globalPolicies.batchApplied', { count: res.updated_sites }),
+      )
+      setBatchPolicyOpen(false)
+      clearSelection()
+      invalidate()
+      void queryClient.invalidateQueries({ queryKey: globalPolicyKeys.all })
+    },
+    onError: (err) => toast.error(localizedErrorMessage(err)),
+  })
 
 
   const invalidate = () => {
@@ -896,7 +925,19 @@ export function SitesListPage() {
           <span className="font-medium text-fg-strong">
             {t('common.batch.selected', { count: selectedIds.length })}
           </span>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<GlobeHemisphereWest weight="duotone" className="h-4 w-4" />}
+              onClick={() => {
+                setBatchPolicySections([...ALL_GLOBAL_POLICY_SECTIONS])
+                setBatchPolicyInherit(true)
+                setBatchPolicyOpen(true)
+              }}
+            >
+              {t('globalPolicies.batchApplyButton')}
+            </Button>
             <Button size="sm" variant="secondary" icon={<Pause weight="duotone" className="h-4 w-4" />} onClick={() => setPendingBatchToggle('pause')}>
               {t('pages.sites.deactivate')}
             </Button>
@@ -1107,8 +1148,68 @@ export function SitesListPage() {
                   />
                 </div>
               </div>
+              <p className="flex items-start gap-2 rounded-md border border-brand/30 bg-brand-soft/50 px-3 py-2 text-xs text-fg-subtle">
+                <GlobeHemisphereWest
+                  weight="duotone"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-fg-brand-strong"
+                />
+                {t('globalPolicies.newSiteInheritHint')}
+              </p>
             </>
           )}
+        </div>
+      </Dialog>
+
+      {/* Batch global policy inheritance dialog */}
+      <Dialog
+        open={batchPolicyOpen}
+        onClose={applyBatchPolicies.isPending ? () => undefined : () => setBatchPolicyOpen(false)}
+        title={t('globalPolicies.batchApplyTitle')}
+        description={t('globalPolicies.batchApplyDescription', { count: selectedIds.length })}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={applyBatchPolicies.isPending}
+              onClick={() => setBatchPolicyOpen(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={batchPolicySections.length === 0 || selectedIds.length === 0}
+              loading={applyBatchPolicies.isPending}
+              onClick={() => applyBatchPolicies.mutate()}
+            >
+              {t('common.confirm')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <Switch
+            checked={batchPolicyInherit}
+            onCheckedChange={setBatchPolicyInherit}
+            label={
+              batchPolicyInherit
+                ? t('globalPolicies.batchModeInherit')
+                : t('globalPolicies.batchModeDetach')
+            }
+            description={
+              batchPolicyInherit
+                ? t('globalPolicies.batchModeInheritHint')
+                : t('globalPolicies.batchModeDetachHint')
+            }
+          />
+          <PillMultiSelect
+            label={t('globalPolicies.batchSectionsLabel')}
+            options={ALL_GLOBAL_POLICY_SECTIONS.map((sec) => ({
+              value: sec,
+              label: t(`globalPolicies.sectionLabels.${sec}`, { defaultValue: sec }),
+            }))}
+            value={batchPolicySections}
+            onChange={(next) => setBatchPolicySections(next as GlobalPolicySection[])}
+          />
         </div>
       </Dialog>
 

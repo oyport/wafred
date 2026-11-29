@@ -233,6 +233,15 @@ pub static GLOBAL_TABLES: &[TableSpec] = &[
         order: "id",
         secrets: &[],
     },
+    TableSpec {
+        name: "global_policy_defaults",
+        scopes: GD,
+        filter: Filter::Singleton,
+        layer: 1,
+        key: Some("id"),
+        order: "id",
+        secrets: &[],
+    },
     // Global (not per-site) since the static-asset access-log filter rides
     // inside every rule bundle.
     TableSpec {
@@ -614,14 +623,15 @@ mod tests {
         assert_eq!(SITE_TABLES.len(), 27);
         // log_retention_settings moved from deployment-only to global: the
         // static-asset access-log filter rides inside every rule bundle.
-        assert_eq!(GLOBAL_TABLES.len(), 6);
+        // global_policy_defaults holds the single-row deployment defaults.
+        assert_eq!(GLOBAL_TABLES.len(), 7);
         assert_eq!(DEPLOYMENT_ONLY_TABLES.len(), 10);
-        assert_eq!(tables_for(VersionScope::Deployment).len(), 43);
+        assert_eq!(tables_for(VersionScope::Deployment).len(), 44);
         let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
             .into_iter()
             .map(|table| table.name)
             .collect();
-        assert_eq!(names.len(), 43, "table names must be unique");
+        assert_eq!(names.len(), 44, "table names must be unique");
     }
 
     #[test]

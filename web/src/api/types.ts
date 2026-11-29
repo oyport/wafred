@@ -181,6 +181,9 @@ export interface Site {
    * Response body replacement policy; `null` when the site replaces nothing.
    */
   response_replace: ResponseReplaceConfig | null
+  proxy_trust_inherit_global?: boolean
+  downstream_timeout_inherit_global?: boolean
+  cache_type_policy_inherit_global?: boolean
   user_id: string
   created_at: string
   updated_at: string
@@ -300,6 +303,7 @@ export interface SslConfig {
   http1_enabled: boolean
   /** Serve HTTP/2; multiplexes requests over one connection (default true). */
   http2_enabled: boolean
+  tls_policy_inherit_global?: boolean
   created_at: string
 }
 
@@ -370,6 +374,8 @@ export interface UpdateSiteRequest {
    * Replaces the whole policy; `null` (or a config with no rules) clears it.
    */
   response_replace?: ResponseReplaceConfig | null
+  proxy_trust_inherit_global?: boolean
+  downstream_timeout_inherit_global?: boolean
 }
 
 export interface CreateUpstreamRequest {
@@ -671,6 +677,7 @@ export interface WafSettings {
   monitor_categories: WafCategory[] | string[]
   monitor_stacks: WafStack[] | string[]
   monitor_managed_rules: string[]
+  inherit_global?: boolean
   created_at: string
   updated_at: string
 }
@@ -688,6 +695,7 @@ export interface UpdateWafSettingsRequest {
   monitor_categories?: string[]
   monitor_stacks?: string[]
   monitor_managed_rules?: string[]
+  inherit_global?: boolean
 }
 
 /** `api::waf_settings::WafPosture` — what the data plane enforces right now. */
@@ -1864,6 +1872,7 @@ export interface SslSettings {
   http1_enabled: boolean
   /** Serve HTTP/2; multiplexes requests over one connection (default true). */
   http2_enabled: boolean
+  tls_policy_inherit_global?: boolean
 }
 
 /** `api::sites::TlsPostureRequest` — the write side of `SslSettings`. */
@@ -1882,6 +1891,7 @@ export interface UpdateSslSettingsRequest {
   always_use_https?: boolean
   http1_enabled?: boolean
   http2_enabled?: boolean
+  tls_policy_inherit_global?: boolean
   /**
    * Unbinds the currently selected certificate in the same request; mutually
    * exclusive with `certificate_id` (the server answers 400 when both are set).
@@ -2157,6 +2167,7 @@ export interface CacheSettings {
   type_limits: Record<string, number> | null
   /** Extension-based cache policy (five families); null when unconfigured. */
   cache_type_policy: CacheTypePolicy | null
+  cache_type_policy_inherit_global?: boolean
   /** The global single-file ceiling every site value is clamped against. */
   global_max_file_size_mb: number
   /** Resolved cap: min(global, max_file_size_mb?). */
@@ -2189,6 +2200,7 @@ export interface UpdateCacheSettingsRequest {
   type_limits?: Record<string, number> | null
   /** Absent = unchanged; null removes the policy. */
   cache_type_policy?: CacheTypePolicy | null
+  cache_type_policy_inherit_global?: boolean
 }
 
 /**
@@ -2305,6 +2317,7 @@ export interface ChallengeConfig {
   issue_limit_per_min: number
   /** Solution submissions accepted per IP per 60-second window. */
   verify_limit_per_min: number
+  inherit_global?: boolean
 }
 
 /** Patch semantics: omitted fields keep their current value (mirrors the server). */
@@ -2584,6 +2597,7 @@ export interface BotConfig {
   verified_ip_group_id: string | null
   /** Verify known crawler user agents by DNS reverse + forward lookups. */
   dns_verification_enabled: boolean
+  inherit_global?: boolean
   updated_at: string
 }
 
@@ -2597,6 +2611,7 @@ export type UpdateBotRequest = Partial<
     | 'ip_verification_enabled'
     | 'verified_ip_group_id'
     | 'dns_verification_enabled'
+    | 'inherit_global'
   >
 >
 
@@ -2634,6 +2649,7 @@ export interface GeoConfig {
   path: string
   /** How `path` matches; the server stores `prefix` when `path` is empty. */
   match_type: PathMatchType | string
+  inherit_global?: boolean
 }
 
 export type UpdateGeoRequest = Partial<Omit<GeoConfig, 'site_id'>>
@@ -2921,6 +2937,7 @@ export interface AiCrawlSettings {
   content_signal_ai_train: boolean
   content_signal_ai_input: boolean
   policies: AiBotPolicySetting[]
+  inherit_global?: boolean
 }
 
 /** `PUT /sites/{siteId}/ai-crawl` — every field optional; `policies` present
@@ -3160,4 +3177,167 @@ export interface UpdateVisitorRequest {
   password?: string
   /** Replaces the whole grant list when present. */
   site_ids?: string[]
+}
+
+/* ── Global policy defaults & inheritance ─────────────────────────── */
+
+export type GlobalPolicySection =
+  | 'waf'
+  | 'challenge'
+  | 'bot'
+  | 'ai_crawl'
+  | 'geo'
+  | 'proxy_trust'
+  | 'downstream_timeout'
+  | 'tls'
+  | 'cache_type_policy'
+  | 'failover'
+  | 'origin_verify_cert'
+
+export const ALL_GLOBAL_POLICY_SECTIONS: GlobalPolicySection[] = [
+  'waf',
+  'challenge',
+  'bot',
+  'ai_crawl',
+  'geo',
+  'proxy_trust',
+  'downstream_timeout',
+  'tls',
+  'cache_type_policy',
+  'failover',
+  'origin_verify_cert',
+]
+
+export interface GlobalWafDefaults {
+  waf_enabled: boolean
+  mode: WafMode | string
+  paranoia_level: number
+  advanced_mode: boolean
+  body_stage_timeout_secs: number
+  monitor_categories: string[]
+  monitor_stacks: string[]
+  monitor_managed_rules: string[]
+}
+
+export interface GlobalChallengeDefaults {
+  enabled: boolean
+  default_level: ChallengeLevel | string
+  clearance_duration_secs: number
+  rate_threshold: number
+  exempt_paths: string[]
+  browser_integrity_check: boolean
+  tls_fingerprint_check: boolean
+  base_difficulty: number
+  max_difficulty: number
+  issue_limit_per_min: number
+  verify_limit_per_min: number
+}
+
+export interface GlobalBotDefaults {
+  enabled: boolean
+  ua_analysis: boolean
+  action: BotAction | string
+  known_bots_whitelist: string[]
+  ip_verification_enabled: boolean
+  verified_ip_group_id: string | null
+  dns_verification_enabled: boolean
+}
+
+export interface GlobalAiCrawlDefaults {
+  enabled: boolean
+  default_action: AiCrawlAction | string
+  robots_mode: string
+  robots_body: string
+  llms_mode: string
+  llms_body: string
+  llms_include_routes: boolean
+  cache_max_age: number
+  content_signal_search: boolean
+  content_signal_ai_train: boolean
+  content_signal_ai_input: boolean
+  policies: AiBotPolicySetting[]
+}
+
+export interface GlobalGeoDefaults {
+  enabled: boolean
+  mode: GeoMode | string
+  countries: string[]
+  blocked_asns: string[]
+  block_unknown: boolean
+  action: GeoAction | string
+  path: string
+  match_type: PathMatchType | string
+  /** IPs / CIDRs that bypass the geo + ASN restriction (sites inheriting it). */
+  exempt_ips?: string[]
+}
+
+export interface GlobalProxyTrustDefaults {
+  trust_proxy_headers: boolean
+  trusted_header: string
+  trust_last_hop: boolean
+  trusted_proxy_ranges: string[]
+  trusted_proxy_group_ids: string[]
+}
+
+export interface GlobalTlsDefaults {
+  min_tls_version: TlsVersion | string
+  max_tls_version: TlsVersion | string | null
+  hsts_enabled: boolean
+  hsts_max_age: number
+  always_use_https: boolean
+  http1_enabled: boolean
+  http2_enabled: boolean
+}
+
+export interface PolicyInheritanceStats {
+  total_sites: number
+  waf: number
+  challenge: number
+  bot: number
+  ai_crawl: number
+  geo: number
+  proxy_trust: number
+  downstream_timeout: number
+  tls: number
+  cache_type_policy: number
+  failover: number
+  origin_verify_cert: number
+}
+
+export interface GlobalPoliciesResponse {
+  waf: GlobalWafDefaults
+  challenge: GlobalChallengeDefaults
+  bot: GlobalBotDefaults
+  ai_crawl: GlobalAiCrawlDefaults
+  geo: GlobalGeoDefaults
+  proxy_trust: GlobalProxyTrustDefaults
+  downstream_timeout_secs: number
+  tls: GlobalTlsDefaults
+  cache_type_policy: CacheTypePolicy | null
+  inheritance_stats: PolicyInheritanceStats
+  updated_at: string
+}
+
+export interface UpdateGlobalPoliciesRequest {
+  waf?: GlobalWafDefaults
+  challenge?: GlobalChallengeDefaults
+  bot?: GlobalBotDefaults
+  ai_crawl?: GlobalAiCrawlDefaults
+  geo?: GlobalGeoDefaults
+  proxy_trust?: GlobalProxyTrustDefaults
+  downstream_timeout_secs?: number
+  tls?: GlobalTlsDefaults
+  cache_type_policy?: CacheTypePolicy | null
+}
+
+export interface ApplyInheritRequest {
+  site_ids: string[]
+  sections: (GlobalPolicySection | 'all')[]
+  inherit: boolean
+}
+
+export interface ApplyInheritResponse {
+  updated_sites: number
+  sections: string[]
+  inherit: boolean
 }

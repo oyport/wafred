@@ -255,6 +255,7 @@ pub struct SslSettingsResponse {
     pub always_use_https: bool,
     pub http1_enabled: bool,
     pub http2_enabled: bool,
+    pub tls_policy_inherit_global: bool,
 }
 
 impl From<TlsPosture> for SslSettingsResponse {
@@ -274,6 +275,7 @@ impl From<TlsPosture> for SslSettingsResponse {
             always_use_https: posture.always_use_https,
             http1_enabled: posture.http1_enabled,
             http2_enabled: posture.http2_enabled,
+            tls_policy_inherit_global: posture.tls_policy_inherit_global,
         }
     }
 }

@@ -133,8 +133,11 @@
       "overview": "Overview",
       "trafficLogs": "Traffic & Logs",
       "securityAssets": "Security Assets",
-      "platform": "Platform"
-    }
+      "platform": "Platform",
+      "globalPolicies": "Global Policies"
+    },
+    "globalSecurityPolicy": "Security Baseline",
+    "globalDeliveryPolicy": "Delivery & Cache"
   },
   "sidebar": {
     "collapse": "Collapse",
@@ -155,7 +158,8 @@
     "openDocs": "Open documentation",
     "recent": "Recently used",
     "shortcuts": "↑↓ navigate · ↵ run · esc close",
-    "noRecent": "Type to search pages, sites and actions"
+    "noRecent": "Type to search pages, sites and actions",
+    "docs": "Documentation"
   },
   "common": {
     "save": "Save",
@@ -224,7 +228,9 @@
     "hide": "Hide",
     "copy": "Copy",
     "saveFailed": "Save failed",
-    "rename": "Rename"
+    "rename": "Rename",
+    "saved": "Saved",
+    "updated": "Updated"
   },
   "status": {
     "active": "Active",
@@ -2579,7 +2585,11 @@
       "selectContinent": "Select all of {{continent}}",
       "clearContinent": "Clear {{continent}}",
       "selectContinentShort": "Select all",
-      "clearContinentShort": "Clear"
+      "clearContinentShort": "Clear",
+      "selectAll": "Select all",
+      "invertSelection": "Invert",
+      "clearAll": "Clear all",
+      "selectedCount": "{{count}} selected"
     },
     "sslGlobal": {
       "title": "SSL/TLS certificates",
@@ -2673,7 +2683,10 @@
       "deleteBlockedServing": "In use by:",
       "deleteBlockedLinked": "Shared with:",
       "goHandle": "Go fix it",
-      "usageUnavailable": "Could not confirm where this certificate is used. Go to the site SSL page to check before deleting."
+      "usageUnavailable": "Could not confirm where this certificate is used. Go to the site SSL page to check before deleting.",
+      "issuerAgent": "Issuer agent",
+      "issuerAgentHint": "Only this agent receives DNS credentials and starts orders. Leave empty to use per-agent scope.",
+      "issuerAgentAuto": "Automatic (per agent)"
     },
     "blockedIps": {
       "title": "IP Blacklist",
@@ -3423,5 +3436,168 @@
   },
   "notFound": {
     "title": "Page not found"
+  },
+  "policySource": {
+    "followingGlobal": "Inheriting Global Default",
+    "followingGlobalHint": "Synced with the deployment-wide default policy. Updates to the global baseline apply automatically.",
+    "siteCustom": "Site Custom Override",
+    "siteCustomHint": "This site uses its own independent settings and is unaffected by global baseline edits.",
+    "editGlobal": "Edit global policy",
+    "switchToCustom": "Customize for this site",
+    "restoreGlobal": "Follow global default",
+    "restoreGlobalTitle": "Restore global default policy?",
+    "restoreGlobalDescription": "Site-specific overrides for this section will be replaced by the global default and stay synced going forward."
+  },
+  "globalPolicies": {
+    "securityTitle": "Global Security Baseline",
+    "securityDescription": "Define shared security defaults inherited by sites to eliminate repetitive per-site setup.",
+    "deliveryTitle": "Global Delivery & Cache Policy",
+    "deliveryDescription": "Manage shared proxy trust, TLS/HSTS baseline, origin & failover defaults, cache ceilings/presets, and custom pages.",
+    "quickNav": "Policy sections",
+    "saved": "Global default policies saved and pushed to edges",
+    "none": "None",
+    "inheritingCount": "{{count}} / {{total}} sites inheriting",
+    "failOpenOn": "Fail open",
+    "failClosedOn": "Fail closed",
+    "failoverScopeHint": "Applies to sites whose failover policy is set to inherit global default.",
+    "newSiteInheritHint": "New sites automatically inherit global security and delivery defaults. You can customize any section per site later.",
+    "batchApplyButton": "Apply global policies",
+    "batchApplyTitle": "Batch apply global policy inheritance",
+    "batchApplyDescription": "Switch inheritance on or off for the {{count}} selected sites.",
+    "batchApplied": "Updated global policy inheritance for {{count}} sites",
+    "batchModeInherit": "Follow global defaults (override site customizations)",
+    "batchModeInheritHint": "Selected sections immediately sync with the global baseline.",
+    "batchModeDetach": "Detach as site-custom (snapshot current defaults)",
+    "batchModeDetachHint": "Copies current global defaults into each site so they can be edited independently.",
+    "batchSectionsLabel": "Policy sections",
+    "sections": {
+      "waf": "WAF Engine & Managed Rules",
+      "challenge": "CC & PoW Challenge",
+      "bot": "Classic Bot Protection",
+      "aiCrawl": "AI Crawl Control",
+      "geo": "Geo & ASN Restrictions",
+      "proxyTrust": "Trusted Proxy / CDN",
+      "tls": "TLS Protocol & HSTS",
+      "originResilience": "Origin, Failover & Timeout",
+      "cache": "Cache Ceilings & Presets"
+    },
+    "sectionLabels": {
+      "waf": "WAF",
+      "challenge": "CC / Challenge",
+      "bot": "Bot Protection",
+      "ai_crawl": "AI Crawl Control",
+      "geo": "Geo / ASN",
+      "proxy_trust": "Proxy Trust",
+      "downstream_timeout": "Downstream Timeout",
+      "tls": "TLS / HSTS",
+      "cache_type_policy": "Cache Type Policy",
+      "failover": "Failover",
+      "origin_verify_cert": "Origin TLS Verify"
+    },
+    "waf": {
+      "title": "Default WAF Engine & Managed Rules",
+      "description": "Shared WAF engine switch, enforcement mode, paranoia level, and monitor-only downgrades.",
+      "enabled": "Enable WAF engine",
+      "enabledHint": "Disabling pauses WAF inspection while keeping rate limits and access rules active.",
+      "mode": "Default enforcement mode",
+      "paranoiaLevel": "Paranoia level",
+      "bodyTimeout": "Body inspection timeout (s)",
+      "advancedMode": "Enable deep inspection (strict rules + body analysis)",
+      "advancedModeHint": "Increases detection coverage for obfuscated attacks with slightly higher edge CPU usage.",
+      "monitorCategories": "Monitor-only attack categories",
+      "monitorCategoriesHint": "Selected families only log matches without blocking.",
+      "monitorStacks": "Monitor-only backend stacks",
+      "monitorStacksHint": "Stack-specific rules only log matches without blocking.",
+      "monitorManagedRules": "Monitor-only managed rule IDs",
+      "monitorManagedRulesHint": "One rule ID per line or comma-separated (e.g. WAFRED-SQLI-001)."
+    },
+    "challenge": {
+      "title": "Default CC & Challenge Parameters",
+      "description": "Shared challenge level, clearance TTL, rate threshold, and adaptive PoW bounds.",
+      "underAttackNote": "Under Attack Mode is an emergency per-site switch and is never overridden by global defaults.",
+      "enabled": "Enable CC / challenge gate",
+      "defaultLevel": "Default challenge level",
+      "clearanceSecs": "Clearance duration (s)",
+      "rateThreshold": "Per-IP requests/min threshold",
+      "baseDifficulty": "Base PoW difficulty",
+      "maxDifficulty": "Max PoW difficulty",
+      "issueLimit": "Issue limit / min",
+      "verifyLimit": "Verify limit / min",
+      "browserIntegrity": "Browser integrity check",
+      "tlsFingerprint": "TLS fingerprint check",
+      "exemptPaths": "Global exempt paths",
+      "exemptPathsHint": "One /-prefixed path per line (e.g. /api/health)."
+    },
+    "bot": {
+      "title": "Default Classic Bot Protection",
+      "description": "Shared non-browser detection, enforcement action, and verified crawler whitelist.",
+      "enabled": "Enable bot protection",
+      "uaAnalysis": "Enable User-Agent analysis",
+      "action": "Action on match",
+      "verifiedIpGroup": "Verified crawler IP group",
+      "ipVerification": "Verify known crawlers by IP group",
+      "dnsVerification": "Verify known crawlers by rDNS/forward DNS",
+      "whitelist": "Known good crawlers whitelist",
+      "whitelistHint": "One case-insensitive User-Agent substring per line."
+    },
+    "aiCrawl": {
+      "title": "Default AI Crawl Control",
+      "description": "Shared policy across 19 AI crawler families, content signals, and robots.txt / llms.txt generation.",
+      "enabled": "Enable AI crawl control",
+      "defaultAction": "Default action",
+      "cacheMaxAge": "Generated file cache max-age (s)",
+      "signalSearch": "Allow AI search indexing",
+      "signalTrain": "Allow AI model training",
+      "signalInput": "Allow AI live retrieval",
+      "robotsMode": "robots.txt mode",
+      "llmsMode": "llms.txt mode",
+      "generate": "Generate",
+      "llmsIncludeRoutes": "Include site routes in generated llms.txt",
+      "familyPolicies": "Per-family crawler policies",
+      "followDefault": "Follow default"
+    },
+    "geo": {
+      "title": "Default Geo & ASN Restrictions",
+      "description": "Shared country allow/block lists, blocked ASNs, and path scope.",
+      "enabled": "Enable Geo / ASN restrictions",
+      "blockUnknown": "Block clients with unknown location",
+      "mode": "List mode",
+      "action": "Action on match",
+      "path": "Path scope (empty = entire site)",
+      "matchType": "Match type",
+      "countries": "Countries / regions",
+      "countrySearchPlaceholder": "Filter by ISO code or name (e.g. US, CN)...",
+      "blockedAsns": "Blocked ASNs",
+      "blockedAsnsHint": "One per line or comma-separated (e.g. AS13335 or 13335).",
+      "exemptIps": "Exempt IPs (whitelist)",
+      "exemptIpsHint": "One IP or CIDR per line. These clients skip the country and ASN restriction (e.g. your servers, office egress, monitors). Applies to sites that inherit this policy; sites with custom geo settings can use an IP allow rule instead."
+    },
+    "proxyTrust": {
+      "description": "Shared trusted forwarded-header and proxy CIDR/group configuration for sites behind CDNs or proxies."
+    },
+    "tls": {
+      "title": "Default TLS Protocol & HSTS Policy",
+      "description": "Shared min/max TLS versions, Always Use HTTPS, HSTS, and HTTP/1.1 & HTTP/2 switches.",
+      "certScopeNote": "Certificate bindings, the HTTPS switch, and client mTLS always stay per-site.",
+      "minVersion": "Minimum TLS version",
+      "maxVersion": "Maximum TLS version",
+      "unlimited": "No upper limit (default)",
+      "alwaysHttps": "Always redirect HTTP to HTTPS",
+      "hstsEnabled": "Enable HSTS header",
+      "hstsMaxAge": "HSTS max-age (s)"
+    },
+    "downstreamTimeout": {
+      "description": "Shared client read/write timeout budget for inheriting sites (1-3600 seconds)."
+    },
+    "cacheTypePolicy": {
+      "title": "Default Cache Type Policy",
+      "description": "Shared extension-based cache presets across 5 content families for inheriting sites.",
+      "unconfigured": "No global default cache type policy configured yet.",
+      "initDefaults": "Load recommended presets",
+      "edgeTtl": "Edge TTL (s)",
+      "browserTtl": "Browser TTL (s)",
+      "extensions": "Extensions (comma-separated)",
+      "clear": "Clear global type policy"
+    }
   }
 }

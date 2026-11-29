@@ -464,6 +464,8 @@ pub struct CacheSettingsResponse {
     /// TTLs and extension lists). `None` when unconfigured — the site then
     /// relies solely on its cache rules.
     pub cache_type_policy: Option<CacheTypePolicy>,
+    /// When `true`, `cache_type_policy` inherits from global defaults.
+    pub cache_type_policy_inherit_global: bool,
     /// The global single-file ceiling every site-level value is clamped
     /// against — shown so the UI can state the effective limit.
     pub global_max_file_size_mb: i32,
@@ -492,6 +494,9 @@ pub struct UpdateCacheSettingsRequest {
     /// removes the policy.
     #[serde(default)]
     pub cache_type_policy: Option<Option<CacheTypePolicy>>,
+    /// When `true`, `cache_type_policy` follows global defaults.
+    #[serde(default)]
+    pub cache_type_policy_inherit_global: Option<bool>,
 }
 
 /// The content families of the extension-based cache type policy, in
@@ -544,7 +549,7 @@ impl CacheTypePolicy {
 /// appear in two families, TTLs stay inside the global rule bounds, and an
 /// enabled family must carry an edge TTL (a zero TTL would silently fall
 /// back to pingora's 1-second default freshness).
-fn validate_cache_type_policy(
+pub(crate) fn validate_cache_type_policy(
     policy: &CacheTypePolicy,
 ) -> Result<(), ApiError> {
     let mut seen: HashMap<String, &str> = HashMap::new();
@@ -639,14 +644,20 @@ async fn settings_view(
         .all(&state.db)
         .await?;
     let global = crate::api::cache_settings::load(&state.db).await?;
+    let global_policies = crate::api::global_policies::load(&state.db).await?;
     let type_limits: Option<HashMap<String, i32>> = model
         .cache_type_limits_mb
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
-    let cache_type_policy: Option<CacheTypePolicy> = model
-        .cache_type_policy
-        .as_ref()
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let cache_type_policy: Option<CacheTypePolicy> =
+        if model.cache_type_policy_inherit_global {
+            global_policies.parsed_cache_type_policy()
+        } else {
+            model
+                .cache_type_policy
+                .as_ref()
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+        };
     Ok(CacheSettingsResponse {
         site_id: model.id,
         quota_mb: model.cache_quota_mb,
@@ -656,6 +667,8 @@ async fn settings_view(
             .unwrap_or(global.max_file_size_mb),
         type_limits,
         cache_type_policy,
+        cache_type_policy_inherit_global: model
+            .cache_type_policy_inherit_global,
         global_max_file_size_mb: global.max_file_size_mb,
         cache_enabled: rules.iter().any(|rule| rule.enabled),
         rule_count: rules.len(),
@@ -750,16 +763,30 @@ async fn update_settings(
         );
         changed = true;
     }
-    if let Some(policy) = payload.cache_type_policy {
-        let stored = policy.clone().map(|policy| {
-            serde_json::to_value(policy).unwrap_or(serde_json::Value::Null)
-        });
+    if payload.cache_type_policy.is_some()
+        || payload.cache_type_policy_inherit_global.is_some()
+    {
+        let was_inherit = model.cache_type_policy_inherit_global;
+        let target_inherit = match payload.cache_type_policy_inherit_global {
+            Some(flag) => flag,
+            None if payload.cache_type_policy.is_some() => false,
+            None => was_inherit,
+        };
         let mut active: site::ActiveModel = model.clone().into();
-        active.cache_type_policy = Set(stored);
+        if let Some(policy) = payload.cache_type_policy {
+            let stored = policy.clone().map(|policy| {
+                serde_json::to_value(policy).unwrap_or(serde_json::Value::Null)
+            });
+            active.cache_type_policy = Set(stored);
+        } else if was_inherit && !target_inherit {
+            let gp = crate::api::global_policies::load(&state.db).await?;
+            active.cache_type_policy = Set(gp.cache_type_policy);
+        }
+        active.cache_type_policy_inherit_global = Set(target_inherit);
         active.update(&state.db).await?;
         tracing::info!(
             site_id = %id,
-            policy = ?policy,
+            inherit = target_inherit,
             "site cache type policy updated"
         );
         changed = true;

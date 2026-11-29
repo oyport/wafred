@@ -14,6 +14,8 @@ import {
   FlowArrow,
   Bell,
   ClockCounterClockwise,
+  ShieldCheck,
+  SlidersHorizontal,
   type Icon,
 } from '@phosphor-icons/react'
 import { cn } from '@/lib/utils'
@@ -70,6 +72,21 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
         { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
         { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
         { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },
+      ],
+    },
+    {
+      labelKey: 'nav.group.globalPolicies',
+      items: [
+        {
+          to: '/policies/security',
+          labelKey: 'nav.globalSecurityPolicy',
+          icon: ShieldCheck,
+        },
+        {
+          to: '/policies/delivery',
+          labelKey: 'nav.globalDeliveryPolicy',
+          icon: SlidersHorizontal,
+        },
       ],
     },
     {

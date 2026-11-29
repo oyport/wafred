@@ -20,6 +20,7 @@ import { TagInput } from '@/components/ui/MultiSelect'
 import { SkeletonCard } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { challengeApi, challengeKeys, defaultChallengeConfig } from '@/api/challenge'
 import {
   MAX_DIFFICULTY,
@@ -316,6 +317,20 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
     },
   })
 
+  const toggleInherit = useMutation({
+    mutationFn: (inherit: boolean) =>
+      challengeApi.update(siteId, { inherit_global: inherit }),
+    onSuccess: (saved) => {
+      setConfig(saved)
+      setDirty(false)
+      toast.success(t('pages.cc.saved'))
+      invalidate()
+    },
+  })
+
+  const challengeInherit = Boolean(config?.inherit_global)
+  const canEditChallenge = canWrite && !challengeInherit
+
   useRegisterUnsaved(dirty)
 
   if (configQuery.isPending) {
@@ -338,6 +353,16 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
     <div>
       {config ? (
         <div className="flex flex-col gap-4">
+          <PolicySourceBar
+            inherit={challengeInherit}
+            canWrite={canWrite}
+            loading={toggleInherit.isPending}
+            globalLink="/policies/security#challenge"
+            note={t('globalPolicies.challenge.underAttackNote')}
+            onSwitchToCustom={() => toggleInherit.mutate(false)}
+            onSwitchToInherit={() => toggleInherit.mutate(true)}
+          />
+          <div className={cn('flex flex-col gap-4', challengeInherit && 'pointer-events-none opacity-65')}>
           {/* Under-attack mode is a sibling card on this tab, not a field of
               this form, so the two controls cannot fight each other. */}
           <Card>
@@ -354,7 +379,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
                   >
                     {t('common.refresh')}
                   </Button>
-                  {canWrite && (
+                  {canEditChallenge && (
                     <Button
                       size="sm"
                       variant="primary"
@@ -376,7 +401,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
             <CardBody className="flex flex-col gap-5">
               <Switch
                 checked={config.enabled}
-                disabled={!canWrite}
+                disabled={!canEditChallenge}
                 onCheckedChange={(enabled) => {
                   if (enabled) {
                     patch({ enabled: true })
@@ -531,6 +556,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
               )}
             </CardBody>
           </Card>
+          </div>
         </div>
       ) : null}
 

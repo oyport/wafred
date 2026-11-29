@@ -23,6 +23,7 @@ import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { botApi, botKeys, defaultBotConfig, COMMON_KNOWN_BOTS } from '@/api/bot'
 import {
   aiCrawlApi,
@@ -111,6 +112,20 @@ export function BotPage() {
     },
   })
 
+  const toggleBotInherit = useMutation({
+    mutationFn: (inherit: boolean) =>
+      botApi.update(siteId, { inherit_global: inherit }),
+    onSuccess: (saved) => {
+      setConfig(saved)
+      setDirty(false)
+      toast.success(t('pages.bot.saved'))
+      void queryClient.invalidateQueries({ queryKey: botKeys.all(siteId) })
+    },
+  })
+
+  const botInherit = Boolean(config?.inherit_global)
+  const canEditBot = canWrite && !botInherit
+
   useRegisterUnsaved(dirty)
 
   const addWhitelistEntry = (pattern: string) => {
@@ -163,7 +178,7 @@ export function BotPage() {
             >
               {t('common.refresh')}
             </Button>
-            {canWrite && (
+            {canEditBot && (
               <Button
                 variant="primary"
                 disabled={!dirty || save.isPending}
@@ -185,6 +200,15 @@ export function BotPage() {
         />
       ) : config ? (
         <div className="flex flex-col gap-6">
+          <PolicySourceBar
+            inherit={botInherit}
+            canWrite={canWrite}
+            loading={toggleBotInherit.isPending}
+            globalLink="/policies/security#bot"
+            onSwitchToCustom={() => toggleBotInherit.mutate(false)}
+            onSwitchToInherit={() => toggleBotInherit.mutate(true)}
+          />
+          <div className={botInherit ? 'pointer-events-none flex flex-col gap-6 opacity-65' : 'flex flex-col gap-6'}>
           <Card>
             <CardHeader title={t('pages.bot.detection')} description={t('pages.bot.detectionHint')} />
             <CardBody className="flex flex-col gap-5">
@@ -359,6 +383,7 @@ export function BotPage() {
               )}
             </CardBody>
           </Card>
+          </div>
 
           <AiCrawlCard siteId={siteId} canWrite={canWrite} />
         </div>
@@ -522,6 +547,9 @@ function AiCrawlCard({ siteId, canWrite }: { siteId: string; canWrite: boolean }
         : t(`pages.bots.aiCrawl.action.${a}`),
   }))
 
+  const aiInherit = Boolean(draft?.inherit_global)
+  const canEditAi = canWrite && !aiInherit
+
   return (
     <Card>
       <CardHeader
@@ -540,10 +568,19 @@ function AiCrawlCard({ siteId, canWrite }: { siteId: string; canWrite: boolean }
           <div className="h-24 animate-pulse rounded-lg bg-recessed" />
         ) : (
           <>
+            <PolicySourceBar
+              inherit={aiInherit}
+              canWrite={canWrite}
+              loading={save.isPending}
+              globalLink="/policies/security#ai-crawl"
+              onSwitchToCustom={() => save.mutate({ inherit_global: false })}
+              onSwitchToInherit={() => save.mutate({ inherit_global: true })}
+            />
+            <div className={aiInherit ? 'pointer-events-none flex flex-col gap-5 opacity-65' : 'flex flex-col gap-5'}>
             {/* Posture */}
             <Switch
               checked={draft.enabled}
-              disabled={!canWrite}
+              disabled={!canEditAi}
               onCheckedChange={(enabled) => patch({ enabled })}
               label={t('pages.bots.aiCrawl.enable')}
               description={t('pages.bots.aiCrawl.enableHint')}
@@ -728,7 +765,7 @@ function AiCrawlCard({ siteId, canWrite }: { siteId: string; canWrite: boolean }
               </p>
             )}
 
-            {canWrite && (
+            {canEditAi && (
               <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
                 <Button
                   variant="primary"
@@ -743,6 +780,7 @@ function AiCrawlCard({ siteId, canWrite }: { siteId: string; canWrite: boolean }
                 </Button>
               </div>
             )}
+            </div>
           </>
         )}
       </CardBody>

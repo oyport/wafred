@@ -26,6 +26,8 @@ pub struct Model {
     pub ip_verification_enabled: bool,
     /// Confirm whitelisted bot user agents via reverse DNS.
     pub dns_verification_enabled: bool,
+    /// When true, bot protection settings inherit from `global_policy_defaults`.
+    pub inherit_global: bool,
     pub updated_at: DateTimeUtc,
 }
 
