@@ -6741,3 +6741,83 @@ The control plane's own access log has its own window,
 `access_log_retention_days` on `GET/PUT /settings/api-protection` (default
 `30` days). The scheduled sweep enforces it; an ad-hoc `DELETE /logs/purge`
 without `site_id` trims it with the same `older_than_days` as the site logs.
+
+---
+
+## Global Policy Defaults
+
+Deployment-wide default policies stored in the single-row `global_policy_defaults`
+table (`id = 1`). Sites may opt into inheriting any supported policy section via
+per-site `inherit_global` (or `proxy_trust_inherit_global`,
+`downstream_timeout_inherit_global`, `tls_policy_inherit_global`,
+`cache_type_policy_inherit_global`) flags instead of maintaining duplicate copies.
+
+- **New sites** created via `POST /sites` start with inheritance enabled across
+  every supported section.
+- **Existing sites** default to `inherit_global = false` on migration so live
+  production configurations never change unexpectedly.
+- **Resolution** happens inside `wafred-server` (both REST views and gRPC rule
+  bundles), so agents always receive the final effective values with zero
+  protocol changes.
+- **Per-site safety**: `challenge.under_attack_mode` and SSL certificate/mTLS
+  bindings always remain site-specific and are never overridden globally.
+
+### GET /policies/defaults
+
+Return the current deployment-wide default policy sections (`waf`, `challenge`,
+`bot`, `ai_crawl`, `geo`, `proxy_trust`, `downstream_timeout_secs`, `tls`,
+`cache_type_policy`), together with live `inheritance_stats` counting how many
+sites currently inherit each section. Readable by any authenticated user.
+
+### PUT /policies/defaults
+
+Partially update one or more global default policy sections. Requires write
+permission (`admin` or write-capable API key). Omitted sections keep their
+current stored values. Every updated section is validated with the same rules as
+its per-site endpoint, and saving pushes fresh rule bundles to every registered
+agent immediately.
+
+**Request:**
+```json
+{
+  "waf": {
+    "waf_enabled": true,
+    "mode": "block",
+    "paranoia_level": 2,
+    "advanced_mode": false,
+    "body_stage_timeout_secs": 30,
+    "monitor_categories": [],
+    "monitor_stacks": [],
+    "monitor_managed_rules": []
+  },
+  "downstream_timeout_secs": 60
+}
+```
+
+### POST /policies/apply-inherit
+
+Batch-switch selected sites between inheriting global defaults (`inherit: true`)
+and maintaining independent site-level copies (`inherit: false`, snapshotting
+current global defaults into each site's row before detaching).
+
+**Request:**
+```json
+{
+  "site_ids": ["11111111-1111-1111-1111-111111111111"],
+  "sections": ["all"],
+  "inherit": true
+}
+```
+
+Supported section values: `"all"`, `"waf"`, `"challenge"`, `"bot"`, `"ai_crawl"`,
+`"geo"`, `"proxy_trust"`, `"downstream_timeout"`, `"tls"`, `"cache_type_policy"`,
+`"failover"`, `"origin_verify_cert"`.
+
+**Response (200):**
+```json
+{
+  "updated_sites": 1,
+  "sections": ["waf", "challenge", "bot", "ai_crawl", "geo", "proxy_trust", "downstream_timeout", "tls", "cache_type_policy", "failover", "origin_verify_cert"],
+  "inherit": true
+}
+```

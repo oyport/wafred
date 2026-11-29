@@ -133,8 +133,11 @@
       "overview": "概要",
       "trafficLogs": "トラフィックとログ",
       "securityAssets": "セキュリティ資産",
-      "platform": "プラットフォーム"
-    }
+      "platform": "プラットフォーム",
+      "globalPolicies": "グローバルポリシー"
+    },
+    "globalSecurityPolicy": "セキュリティベースライン",
+    "globalDeliveryPolicy": "配信・キャッシュ"
   },
   "sidebar": {
     "collapse": "折りたたむ",
@@ -155,7 +158,8 @@
     "openDocs": "ドキュメントを開く",
     "recent": "最近使用した項目",
     "shortcuts": "↑↓ 移動 · ↵ 実行 · esc 閉じる",
-    "noRecent": "入力してページ・サイト・アクションを検索"
+    "noRecent": "入力してページ・サイト・アクションを検索",
+    "docs": "ドキュメント"
   },
   "common": {
     "save": "保存",
@@ -224,7 +228,9 @@
     "hide": "非表示",
     "copy": "コピー",
     "saveFailed": "保存に失敗しました",
-    "rename": "名前を変更"
+    "rename": "名前を変更",
+    "saved": "保存しました",
+    "updated": "更新日時"
   },
   "status": {
     "active": "アクティブ",
@@ -2579,7 +2585,11 @@
       "selectContinent": "{{continent}}をすべて選択",
       "clearContinent": "{{continent}}の選択を解除",
       "selectContinentShort": "すべて選択",
-      "clearContinentShort": "選択解除"
+      "clearContinentShort": "選択解除",
+      "selectAll": "すべて選択",
+      "invertSelection": "反転",
+      "clearAll": "すべて解除",
+      "selectedCount": "{{count}} 件選択中"
     },
     "sslGlobal": {
       "title": "SSL/TLS 証明書",
@@ -2672,7 +2682,13 @@
       "deleteBlockedServing": "使用中：",
       "deleteBlockedLinked": "共有先：",
       "goHandle": "対応する",
-      "usageUnavailable": "証明書の使用状況を確認できませんでした。削除の前にサイトの SSL ページで確認してください。"
+      "usageUnavailable": "証明書の使用状況を確認できませんでした。削除の前にサイトの SSL ページで確認してください。",
+      "rainbowDnsProvider": "Rainbow DNS (DNSMgr)",
+      "rainbowDnsHint": "DNS Manager のベース URL、ユーザー UID、API キーを入力してください。ACME 検証用 TXT レコードは WAFred が自動で作成・削除します。",
+      "rainbowDnsDocs": "API ドキュメントを見る",
+      "rainbowDnsUidPlaceholder": "ユーザー UID",
+      "rainbowDnsKeyPlaceholder": "API キー",
+      "rainbowDnsConfigRequired": "Rainbow DNS には endpoint、uid、key が必要です。"
     },
     "blockedIps": {
       "title": "IP ブラックリスト",
@@ -3230,7 +3246,16 @@
       "tunnelHint": "設定すると、ノードアドレスはプライベートネットワーク内でコネクタが解決します。",
       "tunnelNone": "直接（トンネルなし）",
       "tunnelOffline": "オフライン",
-      "tunnelEmpty": "トンネルがありません — 「エージェント → トンネル」で作成してください。"
+      "tunnelEmpty": "トンネルがありません — 「エージェント → トンネル」で作成してください。",
+      "downstreamTimeout": {
+        "title": "ダウンストリームタイムアウト",
+        "description": "ルート一致後、このサイトでオリジンの読み書きをエッジが待機する時間。",
+        "label": "タイムアウト（秒）",
+        "hint": "既定は 60。サイトルート一致後に適用され、リクエストヘッダー段階はリスナーの既定値を使用します。",
+        "headerNote": "この値はリクエストボディとレスポンス段階に適用されます。リクエストライン/ヘッダー段階はリスナー既定の 60 秒で保護されます。HTTP/2 では書き込み予算はストリーム単位で、読み取りは Pingora が管理します。",
+        "range": "{{min}} から {{max}} までの整数を入力してください",
+        "saved": "ダウンストリームタイムアウトを保存しました"
+      }
     },
     "profile": {
       "title": "アカウント設定",
@@ -3413,5 +3438,168 @@
   },
   "notFound": {
     "title": "ページが見つかりません"
+  },
+  "policySource": {
+    "followingGlobal": "グローバル既定を継承中",
+    "followingGlobalHint": "グローバルポリシーと同期しています。グローバル既定を変更すると自動的に反映されます。",
+    "siteCustom": "サイト個別設定",
+    "siteCustomHint": "このサイトは独立した設定を使用しており、グローバル既定の変更は影響しません。",
+    "editGlobal": "グローバルポリシーを編集",
+    "switchToCustom": "サイト個別に変更",
+    "restoreGlobal": "グローバル既定に戻す",
+    "restoreGlobalTitle": "グローバル既定の継承に戻しますか？",
+    "restoreGlobalDescription": "このセクションの個別設定は破棄され、グローバル既定と同期するようになります。"
+  },
+  "globalPolicies": {
+    "securityTitle": "グローバルセキュリティベースライン",
+    "securityDescription": "複数サイトで共有するセキュリティ既定値を一元管理し、重複設定を削減します。",
+    "deliveryTitle": "グローバル配信・キャッシュポリシー",
+    "deliveryDescription": "プロキシ信頼、TLS/HSTS ベースライン、オリジン検証・フェイルオーバー、キャッシュ上限と種別ポリシー、カスタムページを一元管理します。",
+    "quickNav": "ポリシー目次",
+    "saved": "グローバル既定ポリシーを保存し配信しました",
+    "none": "選択なし",
+    "inheritingCount": "{{count}} / {{total}} サイトが継承中",
+    "failOpenOn": "フェイルオープン",
+    "failClosedOn": "フェイルクローズ",
+    "failoverScopeHint": "フェイルオーバー設定が「グローバル継承」のサイトに適用されます。",
+    "newSiteInheritHint": "新規作成されたサイトは自動的にグローバル既定ポリシーを継承します。必要に応じてサイト単位で個別上書きできます。",
+    "batchApplyButton": "グローバルポリシーを適用",
+    "batchApplyTitle": "グローバルポリシー継承の一括変更",
+    "batchApplyDescription": "選択した {{count}} 件のサイトのグローバルポリシー継承を一括で切り替えます。",
+    "batchApplied": "{{count}} 件のサイトのグローバルポリシー継承を更新しました",
+    "batchModeInherit": "グローバル既定を継承（個別設定を上書き）",
+    "batchModeInheritHint": "選択した項目を即座にグローバル既定と同期させます。",
+    "batchModeDetach": "サイト個別設定に分離（現在の値を複製）",
+    "batchModeDetachHint": "現在のグローバル既定値を各サイトにコピーし、以降は個別に編集できます。",
+    "batchSectionsLabel": "対象セクション",
+    "sections": {
+      "waf": "WAF エンジン・マネージドルール",
+      "challenge": "CC・PoW チャレンジ",
+      "bot": "従来型ボット対策",
+      "aiCrawl": "AI クローラー制御",
+      "geo": "地域・ASN 制限",
+      "proxyTrust": "信頼プロキシ / CDN",
+      "tls": "TLS プロトコル・HSTS",
+      "originResilience": "オリジン・フェイルオーバー・タイムアウト",
+      "cache": "キャッシュ上限・種別ポリシー"
+    },
+    "sectionLabels": {
+      "waf": "WAF",
+      "challenge": "CC / チャレンジ",
+      "bot": "ボット対策",
+      "ai_crawl": "AI クローラー",
+      "geo": "地域 / ASN",
+      "proxy_trust": "プロキシ信頼",
+      "downstream_timeout": "クライアントタイムアウト",
+      "tls": "TLS / HSTS",
+      "cache_type_policy": "キャッシュ種別ポリシー",
+      "failover": "フェイルオーバー",
+      "origin_verify_cert": "オリジン証明書検証"
+    },
+    "waf": {
+      "title": "WAF エンジン・マネージドルール既定",
+      "description": "継承サイト共通の WAF スイッチ、実行モード、厳格度、監視降格リストを設定します。",
+      "enabled": "WAF エンジンを有効化",
+      "enabledHint": "無効にすると WAF 検査のみ停止します（レート制限やアクセス制限は継続）。",
+      "mode": "既定の実行モード",
+      "paranoiaLevel": "パラノイアレベル",
+      "bodyTimeout": "ボディ検査タイムアウト（秒）",
+      "advancedMode": "詳細検査を有効化（厳格ルール＋ボディ解析）",
+      "advancedModeHint": "難読化攻撃の検出率が向上しますが、エッジ CPU 負荷がわずかに増加します。",
+      "monitorCategories": "監視のみに降格する攻撃カテゴリ",
+      "monitorCategoriesHint": "選択したカテゴリはブロックせずログ記録のみ行います。",
+      "monitorStacks": "監視のみに降格するバックエンドスタック",
+      "monitorStacksHint": "特定言語スタック向けルールを記録のみにします。",
+      "monitorManagedRules": "監視のみに降格するマネージドルール ID",
+      "monitorManagedRulesHint": "1 行またはカンマ区切りで指定（例: WAFRED-SQLI-001）。"
+    },
+    "challenge": {
+      "title": "CC・チャレンジ既定パラメータ",
+      "description": "既定のチャレンジ種別、通過トークン有効期間、しきい値、PoW 難易度を共通設定します。",
+      "underAttackNote": "「攻撃防御モード（Under Attack）」は緊急用スイッチのため、常にサイト単位で独立制御されます。",
+      "enabled": "CC / チャレンジ保護を有効化",
+      "defaultLevel": "既定チャレンジレベル",
+      "clearanceSecs": "通過有効期間（秒）",
+      "rateThreshold": "IP あたり毎分しきい値",
+      "baseDifficulty": "基本 PoW 難易度",
+      "maxDifficulty": "最大 PoW 難易度",
+      "issueLimit": "毎分発行上限",
+      "verifyLimit": "毎分検証上限",
+      "browserIntegrity": "ブラウザ整合性チェック",
+      "tlsFingerprint": "TLS フィンガープリント検査",
+      "exemptPaths": "グローバル除外パス",
+      "exemptPathsHint": "/ で始まるパスを 1 行ずつ入力（例: /api/health）。"
+    },
+    "bot": {
+      "title": "従来型ボット対策既定",
+      "description": "非ブラウザ検出、アクション、および正当クローラーの許可リストを共通設定します。",
+      "enabled": "ボット対策を有効化",
+      "uaAnalysis": "User-Agent 解析を有効化",
+      "action": "一致時のアクション",
+      "verifiedIpGroup": "検証済みクローラー IP グループ",
+      "ipVerification": "IP グループによる既知クローラー検証",
+      "dnsVerification": "逆引き/正引き DNS によるクローラー検証",
+      "whitelist": "正当クローラー許可リスト",
+      "whitelistHint": "大文字小文字を区別しない User-Agent 部分文字列を 1 行ずつ入力。"
+    },
+    "aiCrawl": {
+      "title": "AI クローラー制御既定",
+      "description": "19 の AI クローラー系統、コンテンツシグナル、robots.txt / llms.txt 生成を共通管理します。",
+      "enabled": "AI クローラー制御を有効化",
+      "defaultAction": "既定アクション",
+      "cacheMaxAge": "生成ファイルのキャッシュ秒数",
+      "signalSearch": "AI 検索インデックスを許可",
+      "signalTrain": "AI モデル学習を許可",
+      "signalInput": "AI リアルタイム取得を許可",
+      "robotsMode": "robots.txt 生成モード",
+      "llmsMode": "llms.txt 生成モード",
+      "generate": "自動生成",
+      "llmsIncludeRoutes": "llms.txt にサイトルート一覧を含める",
+      "familyPolicies": "AI クローラー系統別ポリシー",
+      "followDefault": "既定に従う"
+    },
+    "geo": {
+      "title": "地域・ASN 制限既定",
+      "description": "国・地域の許可/拒否リスト、ブロック ASN、対象パスを共通設定します。",
+      "enabled": "地域 / ASN 制限を有効化",
+      "blockUnknown": "地域不明の IP をブロック",
+      "mode": "リストモード",
+      "action": "一致時のアクション",
+      "path": "対象パス（空でサイト全体）",
+      "matchType": "一致方式",
+      "countries": "国・地域リスト",
+      "countrySearchPlaceholder": "国コードや国名で絞り込み（例: JP, US）…",
+      "blockedAsns": "ブロック ASN 一覧",
+      "blockedAsnsHint": "1 行またはカンマ区切り（AS13335 または 13335）。",
+      "exemptIps": "除外 IP（ホワイトリスト）",
+      "exemptIpsHint": "1 行に 1 つの IP または CIDR。これらのクライアントは国・ASN 制限の対象外になります（自社サーバー、オフィス出口、監視など）。このポリシーを継承するサイトに適用されます。個別設定のサイトでは IP 許可ルールを使用してください。"
+    },
+    "proxyTrust": {
+      "description": "CDN やリバースプロキシ配下の継承サイト向けに、クライアント IP 抽出設定を共通管理します。"
+    },
+    "tls": {
+      "title": "TLS プロトコル・HSTS 既定",
+      "description": "最小/最大 TLS バージョン、HTTPS リダイレクト、HSTS、HTTP/1.1・HTTP/2 を共通設定します。",
+      "certScopeNote": "証明書割り当て、HTTPS 有効スイッチ、クライアント mTLS は常にサイト個別設定です。",
+      "minVersion": "最小 TLS バージョン",
+      "maxVersion": "最大 TLS バージョン",
+      "unlimited": "上限なし（既定）",
+      "alwaysHttps": "常に HTTPS へリダイレクト",
+      "hstsEnabled": "HSTS ヘッダーを有効化",
+      "hstsMaxAge": "HSTS Max-Age（秒）"
+    },
+    "downstreamTimeout": {
+      "description": "継承サイトの既定クライアント読み書きタイムアウト（1〜3600 秒）。"
+    },
+    "cacheTypePolicy": {
+      "title": "既定キャッシュ種別ポリシー",
+      "description": "5 つのコンテンツ分類に対する拡張子と TTL の既定プリセットを共通管理します。",
+      "unconfigured": "グローバル既定のキャッシュ種別ポリシーは未設定です。",
+      "initDefaults": "推奨プリセットを読み込む",
+      "edgeTtl": "エッジ TTL（秒）",
+      "browserTtl": "ブラウザ TTL（秒）",
+      "extensions": "拡張子一覧（カンマ区切り）",
+      "clear": "グローバル種別ポリシーをクリア"
+    }
   }
 }

@@ -943,6 +943,9 @@ mod tests {
             origin_verify_cert: None,
             downstream_timeout_secs: 60,
             response_replace: None,
+            proxy_trust_inherit_global: false,
+            downstream_timeout_inherit_global: false,
+            cache_type_policy_inherit_global: false,
             created_at: timestamp,
             updated_at: timestamp,
         };

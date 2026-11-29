@@ -33,6 +33,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows, SkeletonStat } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { CertWarningsBadge } from '@/components/ssl/CertWarnings'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { sslApi, sslKeys, daysUntilExpiry, expiryTone, groupCertsByRelation } from '@/api/ssl'
@@ -924,12 +925,35 @@ export function SslPage() {
 
       {/* TLS version window + HSTS */}
       {drafts && (
+        <>
+        <PolicySourceBar
+          className="mb-4"
+          inherit={Boolean(settingsQuery.data?.tls_policy_inherit_global)}
+          canWrite={canWrite}
+          loading={savingScope === 'tls'}
+          globalLink="/policies/delivery#tls"
+          note={t('globalPolicies.tls.certScopeNote')}
+          onSwitchToCustom={() =>
+            saveSettings.mutate({
+              scope: 'tls',
+              payload: { tls_policy_inherit_global: false },
+            })
+          }
+          onSwitchToInherit={() =>
+            saveSettings.mutate({
+              scope: 'tls',
+              payload: { tls_policy_inherit_global: true },
+            })
+          }
+        />
+        <div className={cn(settingsQuery.data?.tls_policy_inherit_global && 'pointer-events-none opacity-65')}>
         <Card className="mb-6">
           <CardHeader
             title={t('pages.ssl.settingsTitle')}
             description={t('pages.ssl.settingsHint')}
             action={
-              canWrite && (
+              canWrite &&
+              !settingsQuery.data?.tls_policy_inherit_global && (
                 <Button
                   variant="primary"
                   size="sm"
@@ -1010,16 +1034,15 @@ export function SslPage() {
             <CardError message={tlsError} />
           </CardBody>
         </Card>
-      )}
 
       {/* HTTP protocol switches — HTTP/1.1 vs HTTP/2 */}
-      {drafts && (
         <Card className="mb-6">
           <CardHeader
             title={t('pages.ssl.protocolsTitle')}
             description={t('pages.ssl.protocolsHint')}
             action={
-              canWrite && (
+              canWrite &&
+              !settingsQuery.data?.tls_policy_inherit_global && (
                 <Button
                   variant="primary"
                   size="sm"
@@ -1063,6 +1086,8 @@ export function SslPage() {
             )}
           </CardBody>
         </Card>
+        </div>
+        </>
       )}
 
       {/* Mutual TLS */}

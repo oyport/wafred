@@ -836,6 +836,9 @@ pub struct GeoConfig {
     pub path: String,
     #[serde(default = "default_match_type")]
     pub match_type: String,
+    /// IPs / CIDRs that bypass the geo + ASN restriction.
+    #[serde(default)]
+    pub exempt_ips: Vec<String>,
 }
 
 // ─── Cache Rules ────────────────────────────────────────────
@@ -3562,6 +3565,7 @@ impl RuleCache {
             action: WafAction::from(g.action),
             path: g.path.clone(),
             match_type: path_match_type(g.match_type),
+            exempt_ips: g.exempt_ips.clone(),
         }
     }
 

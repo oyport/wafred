@@ -72,6 +72,7 @@ async fn every_model_matches_the_migrated_schema() {
         wafred_server::models::control_plane_boot::Entity,
         wafred_server::models::control_plane_stop::Entity,
         wafred_server::models::control_plane_certificate::Entity,
+        wafred_server::models::global_policy_defaults::Entity,
         wafred_server::models::host_sample::Entity,
         wafred_server::models::instance_setting::Entity,
         wafred_server::models::login_history::Entity,

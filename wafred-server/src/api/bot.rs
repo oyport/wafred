@@ -48,6 +48,9 @@ pub struct UpdateBotRequest {
     /// reference (an empty string clears it); omission leaves it unchanged.
     #[serde(default)]
     pub verified_ip_group_id: Option<String>,
+    /// When `true`, bot protection settings inherit from global defaults.
+    #[serde(default)]
+    pub inherit_global: Option<bool>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -68,7 +71,13 @@ async fn get_bot(
     load_site_read(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    Ok(Json(row))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_bot(Some(row), &globals)
+            .ok_or_else(|| {
+                ApiError::Internal("bot protection missing".into())
+            })?;
+    Ok(Json(resolved))
 }
 
 /// `PUT /api/v1/sites/{site_id}/bot-protection`
@@ -82,7 +91,32 @@ async fn update_bot(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
+    let was_inherit = row.inherit_global;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let has_field_edit = payload.enabled.is_some()
+        || payload.ua_analysis.is_some()
+        || payload.js_detection.is_some()
+        || payload.tls_fingerprint.is_some()
+        || payload.behavioral_analysis.is_some()
+        || payload.action.is_some()
+        || payload.known_bots_whitelist.is_some()
+        || payload.ip_verification_enabled.is_some()
+        || payload.dns_verification_enabled.is_some()
+        || payload.verified_ip_group_id.is_some();
+    let target_inherit = match payload.inherit_global {
+        Some(flag) => flag,
+        None if has_field_edit => false,
+        None => was_inherit,
+    };
+
     let mut active: bot_protection::ActiveModel = row.into();
+    if was_inherit && !target_inherit {
+        crate::api::global_policies::apply_bot_defaults_to_active(
+            &mut active,
+            &globals.parsed_bot(),
+        );
+    }
+    active.inherit_global = Set(target_inherit);
 
     if let Some(enabled) = payload.enabled {
         active.enabled = Set(enabled);
@@ -137,7 +171,12 @@ async fn update_bot(
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(updated))
+    let resolved =
+        crate::api::global_policies::resolve_bot(Some(updated), &globals)
+            .ok_or_else(|| {
+                ApiError::Internal("bot protection missing".into())
+            })?;
+    Ok(Json(resolved))
 }
 
 /// Ensures the IP group referenced as the verified-bot source is usable: it
@@ -200,6 +239,7 @@ async fn find_or_create(
         verified_ip_group_id: Set(None),
         ip_verification_enabled: Set(false),
         dns_verification_enabled: Set(false),
+        inherit_global: Set(false),
         updated_at: Set(now),
     }
     .insert(&state.db)

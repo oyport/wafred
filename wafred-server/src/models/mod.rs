@@ -32,6 +32,7 @@ pub mod control_plane_tls;
 pub mod defense_settings;
 pub mod error_pages;
 pub mod geo_rules;
+pub mod global_policy_defaults;
 pub mod host_samples;
 pub mod instance_settings;
 pub mod ip_access_rules;

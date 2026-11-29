@@ -5,6 +5,7 @@ import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { useToast } from '@/components/ui/Toast'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { errorMessage } from '@/api/errors'
 import { useCanWrite } from '@/hooks'
@@ -25,9 +26,30 @@ export function DownstreamTimeoutCard({ site }: { site: Site }) {
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
+  const inheritGlobal = Boolean(site.downstream_timeout_inherit_global)
+  const editable = canWrite && !inheritGlobal
   const saved = site.downstream_timeout_secs ?? DEFAULT_SECONDS
   const [draft, setDraft] = useState(String(saved))
   const [error, setError] = useState<string | null>(null)
+  const [syncedSaved, setSyncedSaved] = useState(`${saved}:${inheritGlobal}`)
+  const nextSaved = `${saved}:${inheritGlobal}`
+  if (nextSaved !== syncedSaved) {
+    setSyncedSaved(nextSaved)
+    setDraft(String(saved))
+  }
+
+  const toggleInherit = useMutation({
+    mutationFn: (inherit: boolean) =>
+      sitesApi.update(site.id, { downstream_timeout_inherit_global: inherit }),
+    onSuccess: () => {
+      setError(null)
+      toast.success(t('pages.basic.downstreamTimeout.saved'))
+      void queryClient.invalidateQueries({
+        queryKey: siteKeys.detail(site.id),
+      })
+    },
+    onError: (e) => setError(errorMessage(e)),
+  })
 
   const parsed = Number(draft)
   const valid =
@@ -59,6 +81,14 @@ export function DownstreamTimeoutCard({ site }: { site: Site }) {
         description={t('pages.basic.downstreamTimeout.description')}
       />
       <CardBody className="space-y-4">
+        <PolicySourceBar
+          inherit={inheritGlobal}
+          canWrite={canWrite}
+          loading={toggleInherit.isPending}
+          globalLink="/policies/delivery#origin-resilience"
+          onSwitchToCustom={() => toggleInherit.mutate(false)}
+          onSwitchToInherit={() => toggleInherit.mutate(true)}
+        />
         <div className="flex flex-wrap items-end gap-4">
           <Input
             type="number"
@@ -66,7 +96,7 @@ export function DownstreamTimeoutCard({ site }: { site: Site }) {
             min={MIN_SECONDS}
             max={MAX_SECONDS}
             step={1}
-            disabled={!canWrite || save.isPending}
+            disabled={!editable || save.isPending}
             label={t('pages.basic.downstreamTimeout.label')}
             hint={t('pages.basic.downstreamTimeout.hint')}
             error={
@@ -85,7 +115,7 @@ export function DownstreamTimeoutCard({ site }: { site: Site }) {
           />
           <Button
             variant="primary"
-            disabled={!canWrite || !dirty || save.isPending}
+            disabled={!editable || !dirty || save.isPending}
             loading={save.isPending}
             onClick={() => {
               if (!valid) {

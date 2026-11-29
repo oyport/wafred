@@ -103,6 +103,12 @@ pub mod sites {
         /// leaves every response untouched.
         #[sea_orm(column_type = "JsonBinary")]
         pub response_replace: Option<Json>,
+        /// When true, trusted-proxy settings inherit from `global_policy_defaults`.
+        pub proxy_trust_inherit_global: bool,
+        /// When true, `downstream_timeout_secs` inherits from `global_policy_defaults`.
+        pub downstream_timeout_inherit_global: bool,
+        /// When true, `cache_type_policy` inherits from `global_policy_defaults`.
+        pub cache_type_policy_inherit_global: bool,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -343,6 +349,9 @@ pub mod site_ssl {
         /// Whether the site answers HTTP/2 requests. Both switches cannot be
         /// off at once; the API rejects that combination.
         pub http2_enabled: bool,
+        /// When true, TLS protocol version, HSTS, HTTPS redirect, and HTTP/1.1 &
+        /// HTTP/2 switches inherit from `global_policy_defaults`.
+        pub tls_policy_inherit_global: bool,
         pub created_at: DateTimeUtc,
     }
 

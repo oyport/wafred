@@ -28,6 +28,9 @@ pub struct Model {
     pub issue_limit_per_min: i32,
     /// Solution submissions accepted per host+IP per 60-second window.
     pub verify_limit_per_min: i32,
+    /// When true, challenge parameters (except per-site `under_attack_mode`)
+    /// inherit from `global_policy_defaults`.
+    pub inherit_global: bool,
     pub updated_at: DateTimeUtc,
 }
 

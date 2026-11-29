@@ -133,8 +133,11 @@
       "overview": "总览",
       "trafficLogs": "流量与日志",
       "securityAssets": "安全资产",
-      "platform": "平台"
-    }
+      "platform": "平台",
+      "globalPolicies": "全局策略"
+    },
+    "globalSecurityPolicy": "安全基线",
+    "globalDeliveryPolicy": "接入与缓存"
   },
   "sidebar": {
     "collapse": "收起",
@@ -155,7 +158,8 @@
     "openDocs": "打开文档",
     "recent": "最近使用",
     "shortcuts": "↑↓ 选择 · ↵ 执行 · esc 关闭",
-    "noRecent": "输入以搜索页面、站点与动作"
+    "noRecent": "输入以搜索页面、站点与动作",
+    "docs": "文档"
   },
   "common": {
     "save": "保存",
@@ -224,7 +228,9 @@
     "hide": "收起",
     "copy": "复制",
     "saveFailed": "保存失败",
-    "rename": "重命名"
+    "rename": "重命名",
+    "saved": "已保存",
+    "updated": "更新时间"
   },
   "status": {
     "active": "运行中",
@@ -2579,7 +2585,11 @@
       "selectContinent": "全选{{continent}}",
       "clearContinent": "取消全选{{continent}}",
       "selectContinentShort": "全选",
-      "clearContinentShort": "取消全选"
+      "clearContinentShort": "取消全选",
+      "selectAll": "全选",
+      "invertSelection": "反选",
+      "clearAll": "清空",
+      "selectedCount": "已选 {{count}} 个"
     },
     "sslGlobal": {
       "title": "SSL/TLS 证书",
@@ -2673,7 +2683,10 @@
       "deleteBlockedServing": "正在使用：",
       "deleteBlockedLinked": "已共享给：",
       "goHandle": "前往处理",
-      "usageUnavailable": "无法确认证书使用情况，请先到站点 SSL 页检查。"
+      "usageUnavailable": "无法确认证书使用情况，请先到站点 SSL 页检查。",
+      "issuerAgent": "签发 Agent",
+      "issuerAgentHint": "仅该 Agent 会收到 DNS 凭据并发起订单。留空则按各 Agent 范围处理。",
+      "issuerAgentAuto": "自动（按 Agent）"
     },
     "blockedIps": {
       "title": "IP 黑名单",
@@ -3423,5 +3436,168 @@
   },
   "notFound": {
     "title": "页面不存在"
+  },
+  "policySource": {
+    "followingGlobal": "跟随全局默认",
+    "followingGlobalHint": "当前配置与全局策略保持同步，修改全局默认将自动应用到本站点。",
+    "siteCustom": "站点独立配置",
+    "siteCustomHint": "当前站点使用独立覆盖配置，不受全局默认策略变更影响。",
+    "editGlobal": "编辑全局策略",
+    "switchToCustom": "切换为站点自定义",
+    "restoreGlobal": "恢复跟随全局",
+    "restoreGlobalTitle": "恢复跟随全局默认？",
+    "restoreGlobalDescription": "站点将放弃当前独立覆盖配置，立即改用全局默认策略，并在后续随全局变更自动同步。"
+  },
+  "globalPolicies": {
+    "securityTitle": "全局安全基线",
+    "securityDescription": "集中管理所有跟随全局策略的站点默认安全配置，减少多站点重复维护成本。",
+    "deliveryTitle": "全局接入与缓存策略",
+    "deliveryDescription": "集中管理代理信任、TLS/HSTS 基线、回源与容灾默认、缓存上限与类型策略及自定义页面。",
+    "quickNav": "策略目录",
+    "saved": "全局默认策略已保存并下发",
+    "none": "不选择",
+    "inheritingCount": "{{count}} / {{total}} 站点跟随",
+    "failOpenOn": "默认放行",
+    "failClosedOn": "默认拒绝",
+    "failoverScopeHint": "适用于故障切换模式设为「跟随全局」的站点。",
+    "newSiteInheritHint": "新建站点将自动跟随全局安全与接入默认策略，您可随时在站点内切换为独立覆盖。",
+    "batchApplyButton": "应用全局策略",
+    "batchApplyTitle": "批量设置全局策略继承",
+    "batchApplyDescription": "为已选中的 {{count}} 个站点批量开启或解除全局默认策略继承。",
+    "batchApplied": "已更新 {{count}} 个站点的全局策略继承状态",
+    "batchModeInherit": "跟随全局默认（覆盖站点独立配置）",
+    "batchModeInheritHint": "所选模块将立即同步为当前全局默认值，并随全局策略更新。",
+    "batchModeDetach": "转为站点独立配置（保留当前快照）",
+    "batchModeDetachHint": "把当前全局默认值复制到各站点作为起点，后续互不影响。",
+    "batchSectionsLabel": "作用模块",
+    "sections": {
+      "waf": "WAF 引擎与托管规则",
+      "challenge": "CC 与工作量挑战",
+      "bot": "传统机器人防护",
+      "aiCrawl": "AI 爬虫控制",
+      "geo": "地域与 ASN 限制",
+      "proxyTrust": "可信代理 / CDN 透传",
+      "tls": "TLS 协议与 HSTS",
+      "originResilience": "回源、容灾与超时",
+      "cache": "缓存上限与类型策略"
+    },
+    "sectionLabels": {
+      "waf": "WAF 防护",
+      "challenge": "CC / 挑战",
+      "bot": "机器人防护",
+      "ai_crawl": "AI 爬虫控制",
+      "geo": "地域 / ASN",
+      "proxy_trust": "代理信任",
+      "downstream_timeout": "客户端超时",
+      "tls": "TLS / HSTS",
+      "cache_type_policy": "缓存类型策略",
+      "failover": "断连容灾",
+      "origin_verify_cert": "回源证书校验"
+    },
+    "waf": {
+      "title": "WAF 引擎与托管规则默认",
+      "description": "为跟随全局的站点统一设置 WAF 开关、拦截模式、严格等级及观察降级清单。",
+      "enabled": "启用 WAF 引擎",
+      "enabledHint": "关闭后仅停用 WAF 检测，不影响速率限制和访问控制。",
+      "mode": "默认执行模式",
+      "paranoiaLevel": "敏感度等级",
+      "bodyTimeout": "请求体检测超时（秒）",
+      "advancedMode": "启用深度检测（严格规则 + 请求体分析）",
+      "advancedModeHint": "开启后会提高复杂攻击检出率，同时略微增加边缘 CPU 开销。",
+      "monitorCategories": "降级为仅记录的攻击类别",
+      "monitorCategoriesHint": "选中的攻击家族在拦截模式下仅记录日志、不阻断。",
+      "monitorStacks": "降级为仅记录的后端技术栈",
+      "monitorStacksHint": "针对特定语言栈的规则仅观察不阻断。",
+      "monitorManagedRules": "降级为仅记录的托管规则 ID",
+      "monitorManagedRulesHint": "每行或逗号分隔一条规则 ID（例如 WAFRED-SQLI-001）。"
+    },
+    "challenge": {
+      "title": "CC 与挑战参数默认",
+      "description": "统一配置默认挑战级别、凭证有效期、触发阈值与自适应 PoW 难度。",
+      "underAttackNote": "「受攻击模式（Under Attack）」为紧急开关，始终仅按单站点独立生效，不受全局策略覆盖。",
+      "enabled": "启用 CC / 挑战防护",
+      "defaultLevel": "默认挑战类型",
+      "clearanceSecs": "通行凭证有效期（秒）",
+      "rateThreshold": "单 IP 每分钟触发阈值",
+      "baseDifficulty": "基础 PoW 难度",
+      "maxDifficulty": "最高 PoW 难度",
+      "issueLimit": "每分钟签发上限",
+      "verifyLimit": "每分钟校验上限",
+      "browserIntegrity": "浏览器完整性检查",
+      "tlsFingerprint": "TLS 指纹检查",
+      "exemptPaths": "全局豁免路径",
+      "exemptPathsHint": "每行一个以 / 开头的路径前缀（如 /api/health）。"
+    },
+    "bot": {
+      "title": "传统机器人防护默认",
+      "description": "统一配置非浏览器客户端识别、动作以及已知合规爬虫白名单。",
+      "enabled": "启用机器人防护",
+      "uaAnalysis": "启用 User-Agent 特征分析",
+      "action": "命中动作",
+      "verifiedIpGroup": "可信爬虫 IP 组",
+      "ipVerification": "基于 IP 组校验已知爬虫",
+      "dnsVerification": "基于 rDNS/正向 DNS 校验已知爬虫",
+      "whitelist": "已知合规爬虫白名单",
+      "whitelistHint": "每行填写一个不区分大小写的 User-Agent 关键词。"
+    },
+    "aiCrawl": {
+      "title": "AI 爬虫控制默认",
+      "description": "统一管理 19 个主流 AI 爬虫家族策略、内容信号及 robots.txt / llms.txt 生成。",
+      "enabled": "启用 AI 爬虫控制",
+      "defaultAction": "默认动作",
+      "cacheMaxAge": "生成文件缓存时长（秒）",
+      "signalSearch": "允许 AI 搜索索引",
+      "signalTrain": "允许 AI 模型训练",
+      "signalInput": "允许 AI 实时抓取引用",
+      "robotsMode": "robots.txt 生成模式",
+      "llmsMode": "llms.txt 生成模式",
+      "generate": "自动生成",
+      "llmsIncludeRoutes": "llms.txt 自动包含站点路由列表",
+      "familyPolicies": "各 AI 爬虫家族默认策略",
+      "followDefault": "跟随默认动作"
+    },
+    "geo": {
+      "title": "地域与 ASN 访问控制默认",
+      "description": "统一设置国家/地区黑白名单、ASN 拦截及适用路径范围。",
+      "enabled": "启用地域 / ASN 限制",
+      "blockUnknown": "拦截无法识别归属地的 IP",
+      "mode": "名单模式",
+      "action": "命中动作",
+      "path": "生效路径（留空为全站）",
+      "matchType": "路径匹配方式",
+      "countries": "国家 / 地区列表",
+      "countrySearchPlaceholder": "搜索国家代码或名称（如 CN、US）…",
+      "blockedAsns": "封禁 ASN 列表",
+      "blockedAsnsHint": "每行或逗号分隔，支持 AS13335 或 13335 格式。",
+      "exemptIps": "例外 IP（白名单）",
+      "exemptIpsHint": "每行一个 IP 或 CIDR。这些客户端不受国家和 ASN 限制（如自有服务器、办公出口、监控探针）。对继承本策略的站点生效；自定义地域设置的站点可改用 IP 放行规则。"
+    },
+    "proxyTrust": {
+      "description": "为部署在 CDN 或前置反向代理后的所有跟随站点统一配置真实客户端 IP 提取方式。"
+    },
+    "tls": {
+      "title": "TLS 协议与 HSTS 默认",
+      "description": "统一定义最低/最高 TLS 版本、强制 HTTPS 跳转、HSTS 与 HTTP/1.1 & HTTP/2 开关。",
+      "certScopeNote": "域名证书选择、HTTPS 总开关与客户端 mTLS 始终属于各站点独立配置。",
+      "minVersion": "最低 TLS 版本",
+      "maxVersion": "最高 TLS 版本",
+      "unlimited": "不限制（默认）",
+      "alwaysHttps": "始终强制跳转 HTTPS",
+      "hstsEnabled": "启用 HSTS 响应头",
+      "hstsMaxAge": "HSTS Max-Age（秒）"
+    },
+    "downstreamTimeout": {
+      "description": "为跟随全局的站点设置默认客户端读写超时预算（1–3600 秒）。"
+    },
+    "cacheTypePolicy": {
+      "title": "默认缓存类型策略",
+      "description": "统一配置 5 大静态资源分类的默认扩展名与边缘/浏览器 TTL，供跟随站点直接复用。",
+      "unconfigured": "尚未配置全局默认缓存类型策略（跟随站点将保持未配置状态）。",
+      "initDefaults": "载入推荐默认分类",
+      "edgeTtl": "边缘 TTL（秒）",
+      "browserTtl": "浏览器 TTL（秒）",
+      "extensions": "扩展名列表（逗号分隔）",
+      "clear": "清空全局类型策略"
+    }
   }
 }

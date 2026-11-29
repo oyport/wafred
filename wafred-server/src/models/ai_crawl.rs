@@ -39,6 +39,8 @@ pub mod site_ai_crawl_settings {
         pub content_signal_search: bool,
         pub content_signal_ai_train: bool,
         pub content_signal_ai_input: bool,
+        /// When true, AI crawler policy inherits from `global_policy_defaults`.
+        pub inherit_global: bool,
         pub created_at: DateTime<Utc>,
         pub updated_at: DateTime<Utc>,
     }

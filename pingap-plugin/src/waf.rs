@@ -1238,6 +1238,8 @@ struct GeoRule {
     allowed_countries: HashSet<String>,
     blocked_asns: HashSet<u32>,
     block_unknown: bool,
+    /// Clients in these ranges bypass the geo / ASN restriction.
+    exempt: Option<Arc<IpRules>>,
     challenge: bool,
     /// The policy answers with a basic auth prompt instead of a block page.
     basic_auth: bool,
@@ -1474,6 +1476,11 @@ impl AccessPolicy {
         if !geo.path.as_ref().is_none_or(|scope| scope.matches(path)) {
             return PolicyOutcome::NoMatch;
         }
+        if let (Some(exempt), Some(addr)) = (geo.exempt.as_ref(), addr) {
+            if exempt.is_match_addr(&addr) {
+                return PolicyOutcome::NoMatch;
+            }
+        }
         let asn_denied = !geo.blocked_asns.is_empty()
             && addr.is_some_and(|addr| {
                 lookup_asn_addr(addr)
@@ -1530,6 +1537,11 @@ impl GeoRule {
                 .filter_map(|asn| parse_asn(asn))
                 .collect(),
             block_unknown: cfg.block_unknown,
+            exempt: if cfg.exempt_ips.is_empty() {
+                None
+            } else {
+                Some(shared_ip_rules(&cfg.exempt_ips))
+            },
             challenge: matches!(
                 cfg.action,
                 CacheWafAction::Challenge | CacheWafAction::JsChallenge

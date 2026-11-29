@@ -1291,7 +1291,10 @@ fn ip_group_to_proto(row: &ip_groups::Model) -> IpAccessRule {
 }
 
 /// Converts stored geo rules into the protocol representation.
-fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
+fn geo_to_proto(
+    row: Option<&geo_rules::Model>,
+    exempt_ips: Vec<String>,
+) -> GeoConfig {
     match row {
         Some(g) => GeoConfig {
             enabled: g.enabled,
@@ -1310,6 +1313,7 @@ fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
             action: action::to_proto(&g.action),
             path: g.path.clone(),
             match_type: path_match_type(&g.match_type),
+            exempt_ips,
         },
         None => GeoConfig {
             enabled: false,
@@ -1320,6 +1324,7 @@ fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
             action: action::to_proto(action::BLOCK),
             path: String::new(),
             match_type: PathMatchType::PathMatchPrefix as i32,
+            exempt_ips: Vec::new(),
         },
     }
 }
@@ -1749,6 +1754,14 @@ pub async fn build_rule_bundle(
     db: &DatabaseConnection,
     site_row: &site::Model,
 ) -> Result<RuleBundle, sea_orm::DbErr> {
+    let globals =
+        crate::api::global_policies::load(db).await.map_err(|err| {
+            DbErr::Custom(format!("global_policy_defaults: {err}"))
+        })?;
+    let effective_site =
+        crate::api::global_policies::resolve_site_fields(site_row, &globals);
+    let site_row = &effective_site;
+
     let rules_rows = load_rules(db, site_row.id).await?;
     let groups = load_rule_groups(db, site_row.id).await?;
     let rate_limits = load_rate_limits(db, site_row.id).await?;
@@ -1757,13 +1770,30 @@ pub async fn build_rule_bundle(
     let pools = load_pools(db, site_row.id).await?;
     let routes = load_routes(db, site_row.id).await?;
     let route_groups = load_route_groups(db, &routes).await?;
-    let ssl = load_ssl(db, site_row.id).await?;
+    let ssl = crate::api::global_policies::resolve_ssl(
+        load_ssl(db, site_row.id).await?,
+        &globals,
+    );
     let ip_rules = load_ip_access_rules(db, site_row.id).await?;
     let ip_groups = load_ip_groups(db, site_row.id).await?;
     let referenced_groups = load_referenced_groups(db, &ip_rules).await?;
-    let geo = load_geo_rules(db, site_row.id).await?;
-    let challenge = load_challenge_settings(db, site_row.id).await?;
-    let waf_settings = load_waf_settings(db, site_row.id).await?;
+    let geo_row = load_geo_rules(db, site_row.id).await?;
+    // Exempt IPs are a global-baseline feature: only sites that inherit the
+    // geo policy pick them up; custom sites use their own IP allow rules.
+    let geo_exempt_ips = if geo_row.as_ref().is_some_and(|r| r.inherit_global) {
+        globals.parsed_geo().exempt_ips
+    } else {
+        Vec::new()
+    };
+    let geo = crate::api::global_policies::resolve_geo(geo_row, &globals);
+    let challenge = crate::api::global_policies::resolve_challenge(
+        load_challenge_settings(db, site_row.id).await?,
+        &globals,
+    );
+    let waf_settings = crate::api::global_policies::resolve_waf(
+        load_waf_settings(db, site_row.id).await?,
+        &globals,
+    );
     let basic_auth = load_basic_auth(db, site_row.id).await?;
     let (oidc, oidc_provider_row) =
         load_oidc_with_provider(db, site_row.id).await?;
@@ -1772,10 +1802,13 @@ pub async fn build_rule_bundle(
     let certificates = load_certificates(db, site_row.id).await?;
     let path_exceptions = load_path_exceptions(db, site_row.id).await?;
     let path_restrictions = load_path_restrictions(db, site_row.id).await?;
-    let bot = load_bot_protection(db, site_row.id).await?;
+    let bot = crate::api::global_policies::resolve_bot(
+        load_bot_protection(db, site_row.id).await?,
+        &globals,
+    );
     let verified_bot_ranges =
         load_verified_bot_ranges(db, bot.as_ref()).await?;
-    let ai_crawl = load_ai_crawl(db, site_row, &routes).await?;
+    let ai_crawl = load_ai_crawl(db, site_row, &routes, &globals).await?;
     let mtls = load_mtls(db, site_row.id).await?;
     // A missing settings row means observation mode was never switched on, so
     // the data plane keeps enforcing; the failover default likewise falls
@@ -1893,7 +1926,7 @@ pub async fn build_rule_bundle(
             .filter_map(|row| ip_access_rule_to_proto(row, &referenced_groups))
             .chain(ip_groups.iter().map(ip_group_to_proto))
             .collect(),
-        geo: Some(geo_to_proto(geo.as_ref())),
+        geo: Some(geo_to_proto(geo.as_ref(), geo_exempt_ips)),
         cache_rules: caches
             .iter()
             .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
@@ -1953,17 +1986,23 @@ async fn load_ai_crawl(
     db: &DatabaseConnection,
     site_row: &site::Model,
     routes: &[site_routes::Model],
+    globals: &crate::models::global_policy_defaults::Model,
 ) -> Result<Option<AiCrawlConfig>, DbErr> {
-    let settings = crate::api::ai_crawl::load_settings(db, site_row.id)
+    let (raw_settings, inherit_global) =
+        crate::api::ai_crawl::load_settings_with_inherit(db, site_row.id)
+            .await
+            .map_err(|err| {
+                DbErr::Custom(format!("ai_crawl settings: {err}"))
+            })?;
+    let raw_policies = crate::api::ai_crawl::load_policies(db, site_row.id)
         .await
-        .map_err(|err| {
-        DbErr::Custom(format!("ai_crawl settings: {err}"))
-    })?;
-    let policies = crate::api::ai_crawl::load_policies(db, site_row.id)
-        .await
-        .map_err(|err| {
-        DbErr::Custom(format!("ai_crawl policies: {err}"))
-    })?;
+        .map_err(|err| DbErr::Custom(format!("ai_crawl policies: {err}")))?;
+    let (settings, policies) = crate::api::global_policies::resolve_ai_crawl(
+        raw_settings,
+        raw_policies,
+        inherit_global,
+        globals,
+    );
 
     let robots_body =
         render_ai_file(&settings.robots_mode, &settings.robots_body, || {
@@ -2157,10 +2196,20 @@ pub async fn build_site_config(
         query = query.filter(site::Column::Id.is_in(ids.iter().copied()));
     }
     let rows = query.all(db).await?;
+    let globals =
+        crate::api::global_policies::load(db).await.map_err(|err| {
+            DbErr::Custom(format!("global_policy_defaults: {err}"))
+        })?;
+    let effective_rows: Vec<site::Model> = rows
+        .iter()
+        .map(|row| {
+            crate::api::global_policies::resolve_site_fields(row, &globals)
+        })
+        .collect();
 
     // Resolve every trusted-proxy IP group the sites reference in one query;
     // disabled groups are skipped so they stop widening the trust scope.
-    let mut group_ids: Vec<Uuid> = rows
+    let mut group_ids: Vec<Uuid> = effective_rows
         .iter()
         .flat_map(|row| row.trusted_proxy_group_ids.iter().copied())
         .collect();
@@ -2204,9 +2253,9 @@ pub async fn build_site_config(
         }
     }
 
-    let mut sites = Vec::with_capacity(rows.len());
+    let mut sites = Vec::with_capacity(effective_rows.len());
     let mut updated_at = Utc.timestamp_opt(0, 0).unwrap();
-    for row in &rows {
+    for row in &effective_rows {
         let bundle = build_rule_bundle(db, row).await?;
         if row.updated_at > updated_at {
             updated_at = row.updated_at;
@@ -2359,6 +2408,7 @@ mod tests {
             verified_ip_group_id: None,
             ip_verification_enabled: false,
             dns_verification_enabled: false,
+            inherit_global: false,
             updated_at: Utc::now(),
         }
     }
@@ -2630,6 +2680,7 @@ mod tests {
             monitor_stacks: stacks,
             monitor_managed_rules: managed_rules,
             body_stage_timeout_secs: DEFAULT_BODY_STAGE_TIMEOUT_SECS,
+            inherit_global: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -3376,6 +3427,7 @@ mod tests {
             always_use_https: false,
             http1_enabled: true,
             http2_enabled: true,
+            tls_policy_inherit_global: false,
             created_at: Utc::now(),
         }
     }

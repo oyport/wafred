@@ -28,6 +28,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { Skeleton, SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { cachingApi, cacheKeys } from '@/api/caching'
 import { useCanWrite } from '@/hooks'
 import { cn } from '@/lib/utils'
@@ -1380,7 +1381,25 @@ export function CachingPage() {
                   <Skeleton className="h-20 w-full" />
                 ) : (
                   <>
-                    <div className="flex flex-col gap-3">
+                    <PolicySourceBar
+                      inherit={Boolean(settings?.cache_type_policy_inherit_global)}
+                      canWrite={canWrite}
+                      loading={savePolicy.isPending}
+                      globalLink="/policies/delivery#cache"
+                      onSwitchToCustom={() =>
+                        savePolicy.mutate({ cache_type_policy_inherit_global: false })
+                      }
+                      onSwitchToInherit={() =>
+                        savePolicy.mutate({ cache_type_policy_inherit_global: true })
+                      }
+                    />
+                    <div
+                      className={cn(
+                        'flex flex-col gap-3',
+                        settings?.cache_type_policy_inherit_global &&
+                          'pointer-events-none opacity-65',
+                      )}
+                    >
                       {POLICY_CATEGORIES.map((key) => {
                         const row = policyInput[key]
                         const update = (patch: Partial<PolicyRowState>) => {
@@ -1463,7 +1482,10 @@ export function CachingPage() {
                         size="sm"
                         variant="primary"
                         disabled={
-                          !canWrite || !policyDirty || savePolicy.isPending
+                          !canWrite ||
+                          Boolean(settings?.cache_type_policy_inherit_global) ||
+                          !policyDirty ||
+                          savePolicy.isPending
                         }
                         loading={savePolicy.isPending}
                         onClick={submitPolicy}

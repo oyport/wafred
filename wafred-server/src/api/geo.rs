@@ -48,6 +48,9 @@ pub struct UpdateGeoRequest {
     pub path: Option<String>,
     #[serde(default)]
     pub match_type: Option<String>,
+    /// When `true`, geo/ASN rules inherit from global defaults.
+    #[serde(default)]
+    pub inherit_global: Option<bool>,
 }
 
 /// How far back the country statistics look.
@@ -209,7 +212,11 @@ async fn get_geo(
     load_site_read(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    Ok(Json(row))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_geo(Some(row), &globals)
+            .ok_or_else(|| ApiError::Internal("geo rules missing".into()))?;
+    Ok(Json(resolved))
 }
 
 /// `PUT /api/v1/sites/{site_id}/geo`
@@ -223,9 +230,41 @@ async fn update_geo(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    let stored_path = row.path.clone();
-    let stored_match_type = row.match_type.clone();
+    let was_inherit = row.inherit_global;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let g = globals.parsed_geo();
+    let has_field_edit = payload.enabled.is_some()
+        || payload.mode.is_some()
+        || payload.countries.is_some()
+        || payload.blocked_asns.is_some()
+        || payload.block_unknown.is_some()
+        || payload.action.is_some()
+        || payload.path.is_some()
+        || payload.match_type.is_some();
+    let target_inherit = match payload.inherit_global {
+        Some(flag) => flag,
+        None if has_field_edit => false,
+        None => was_inherit,
+    };
+
+    let stored_path = if was_inherit {
+        g.path.clone()
+    } else {
+        row.path.clone()
+    };
+    let stored_match_type = if was_inherit {
+        g.match_type.clone()
+    } else {
+        row.match_type.clone()
+    };
     let mut active: geo_rules::ActiveModel = row.into();
+    if was_inherit && !target_inherit {
+        crate::api::global_policies::apply_geo_defaults_to_active(
+            &mut active,
+            &g,
+        );
+    }
+    active.inherit_global = Set(target_inherit);
 
     if let Some(enabled) = payload.enabled {
         active.enabled = Set(enabled);
@@ -303,7 +342,10 @@ async fn update_geo(
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(updated))
+    let resolved =
+        crate::api::global_policies::resolve_geo(Some(updated), &globals)
+            .ok_or_else(|| ApiError::Internal("geo rules missing".into()))?;
+    Ok(Json(resolved))
 }
 
 /// Finds the geo_rules row for a site, creating a default one if absent.
@@ -331,6 +373,7 @@ async fn find_or_create(
         action: Set(action::BLOCK.to_string()),
         path: Set(String::new()),
         match_type: Set("prefix".to_string()),
+        inherit_global: Set(false),
         updated_at: Set(now),
     }
     .insert(&state.db)

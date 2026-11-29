@@ -182,6 +182,9 @@ pub struct SiteResponse {
     /// Response body replacement policy; `None` when the site replaces
     /// nothing and no `sub_filter` plugin is generated for it.
     pub response_replace: Option<ResponseReplaceConfig>,
+    pub proxy_trust_inherit_global: bool,
+    pub downstream_timeout_inherit_global: bool,
+    pub cache_type_policy_inherit_global: bool,
     pub user_id: Uuid,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -224,6 +227,11 @@ impl From<site::Model> for SiteResponse {
                 .response_replace
                 .as_ref()
                 .and_then(ResponseReplaceConfig::from_json),
+            proxy_trust_inherit_global: model.proxy_trust_inherit_global,
+            downstream_timeout_inherit_global: model
+                .downstream_timeout_inherit_global,
+            cache_type_policy_inherit_global: model
+                .cache_type_policy_inherit_global,
             user_id: model.user_id,
             created_at: model.created_at,
             updated_at: model.updated_at,
@@ -254,6 +262,9 @@ struct SiteListRow {
     origin_verify_cert: Option<bool>,
     downstream_timeout_secs: i32,
     response_replace: Option<serde_json::Value>,
+    proxy_trust_inherit_global: bool,
+    downstream_timeout_inherit_global: bool,
+    cache_type_policy_inherit_global: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -286,6 +297,11 @@ impl From<SiteListRow> for SiteResponse {
                 .response_replace
                 .as_ref()
                 .and_then(ResponseReplaceConfig::from_json),
+            proxy_trust_inherit_global: row.proxy_trust_inherit_global,
+            downstream_timeout_inherit_global: row
+                .downstream_timeout_inherit_global,
+            cache_type_policy_inherit_global: row
+                .cache_type_policy_inherit_global,
             user_id: row.user_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -337,6 +353,7 @@ pub struct SslResponse {
     /// `GET` reads them back.
     pub http1_enabled: bool,
     pub http2_enabled: bool,
+    pub tls_policy_inherit_global: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -378,6 +395,7 @@ impl From<site_ssl::Model> for SslResponse {
             always_use_https: model.always_use_https,
             http1_enabled: model.http1_enabled,
             http2_enabled: model.http2_enabled,
+            tls_policy_inherit_global: model.tls_policy_inherit_global,
             created_at: model.created_at,
         }
     }
@@ -463,6 +481,12 @@ pub struct UpdateSiteRequest {
     /// console sends after deleting the last rule row.
     #[serde(default, deserialize_with = "deserialize_present_nullable")]
     pub response_replace: Option<Option<ResponseReplaceConfig>>,
+    /// When `true`, trusted-proxy settings inherit from global defaults.
+    #[serde(default)]
+    pub proxy_trust_inherit_global: Option<bool>,
+    /// When `true`, `downstream_timeout_secs` inherits from global defaults.
+    #[serde(default)]
+    pub downstream_timeout_inherit_global: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,7 +513,9 @@ fn default_site_downstream_timeout_secs() -> u32 {
     crate::defaults::DEFAULT_SITE_DOWNSTREAM_TIMEOUT_SECS as u32
 }
 
-fn validate_site_downstream_timeout_secs(value: u32) -> Result<i32, ApiError> {
+pub(crate) fn validate_site_downstream_timeout_secs(
+    value: u32,
+) -> Result<i32, ApiError> {
     let value = i32::try_from(value).unwrap_or(i32::MAX);
     if !(crate::defaults::MIN_SITE_DOWNSTREAM_TIMEOUT_SECS
         ..=crate::defaults::MAX_SITE_DOWNSTREAM_TIMEOUT_SECS)
@@ -903,6 +929,10 @@ pub struct TlsPostureRequest {
     pub http1_enabled: Option<bool>,
     #[serde(default)]
     pub http2_enabled: Option<bool>,
+    /// When `true`, TLS protocol/HSTS/HTTPS-redirect/HTTP1&2 switches inherit
+    /// from global defaults.
+    #[serde(default)]
+    pub tls_policy_inherit_global: Option<bool>,
 }
 
 /// Largest HSTS lifetime accepted, in seconds (two years).
@@ -925,6 +955,7 @@ pub(crate) struct TlsPosture {
     pub always_use_https: bool,
     pub http1_enabled: bool,
     pub http2_enabled: bool,
+    pub tls_policy_inherit_global: bool,
 }
 
 impl TlsPosture {
@@ -947,6 +978,7 @@ impl TlsPosture {
             // A fresh site serves both protocols; HTTP/2 is the faster one.
             http1_enabled: true,
             http2_enabled: true,
+            tls_policy_inherit_global: false,
         }
     }
 
@@ -966,6 +998,7 @@ impl TlsPosture {
             always_use_https: model.always_use_https,
             http1_enabled: model.http1_enabled,
             http2_enabled: model.http2_enabled,
+            tls_policy_inherit_global: model.tls_policy_inherit_global,
         }
     }
 
@@ -1114,6 +1147,7 @@ impl TlsPosture {
         active.always_use_https = Set(self.always_use_https);
         active.http1_enabled = Set(self.http1_enabled);
         active.http2_enabled = Set(self.http2_enabled);
+        active.tls_policy_inherit_global = Set(self.tls_policy_inherit_global);
     }
 }
 
@@ -1219,11 +1253,40 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
         }
     }
 
-    let current = match &existing {
-        Some(row) => TlsPosture::from_model(row),
+    let globals = crate::api::global_policies::load(db).await?;
+    let has_tls_policy_edit = req.min_tls_version.is_some()
+        || req.max_tls_version.is_some()
+        || req.hsts_enabled.is_some()
+        || req.hsts_max_age.is_some()
+        || req.always_use_https.is_some()
+        || req.http1_enabled.is_some()
+        || req.http2_enabled.is_some();
+    let was_inherit = existing
+        .as_ref()
+        .is_some_and(|row| row.tls_policy_inherit_global);
+    let target_inherit = match req.tls_policy_inherit_global {
+        Some(flag) => flag,
+        None if has_tls_policy_edit => false,
+        None => was_inherit,
+    };
+    let mut current = match &existing {
+        Some(row) => {
+            if was_inherit {
+                let resolved = crate::api::global_policies::resolve_ssl(
+                    Some(row.clone()),
+                    &globals,
+                )
+                .unwrap_or_else(|| row.clone());
+                TlsPosture::from_model(&resolved)
+            } else {
+                TlsPosture::from_model(row)
+            }
+        },
         None => TlsPosture::unset(),
     };
+    current.tls_policy_inherit_global = target_inherit;
     let mut next = current.merged(req)?;
+    next.tls_policy_inherit_global = target_inherit;
 
     // A concrete certificate source outranks the generated leaf: an upload, a
     // selected row (`merged` already cleared the switch for one) or an ACME
@@ -1320,12 +1383,24 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
                 always_use_https: Set(false),
                 http1_enabled: Set(true),
                 http2_enabled: Set(true),
+                tls_policy_inherit_global: Set(false),
                 created_at: Set(Utc::now()),
             };
             next.apply_to(&mut active);
             apply_cert_action(&mut active, &action);
             active.insert(db).await?;
         },
+    }
+
+    if next.tls_policy_inherit_global {
+        let g = globals.parsed_tls();
+        next.min_tls_version = g.min_tls_version;
+        next.max_tls_version = g.max_tls_version;
+        next.hsts_enabled = g.hsts_enabled;
+        next.hsts_max_age = g.hsts_max_age;
+        next.always_use_https = g.always_use_https;
+        next.http1_enabled = g.http1_enabled;
+        next.http2_enabled = g.http2_enabled;
     }
 
     Ok(next)
@@ -1341,13 +1416,15 @@ pub(crate) async fn load_tls_posture(
         .filter(site_ssl::Column::SiteId.eq(site_id))
         .one(&state.db)
         .await?;
-    Ok(match row {
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved = crate::api::global_policies::resolve_ssl(row, &globals);
+    Ok(match resolved {
         Some(row) => TlsPosture::from_model(&row),
         None => TlsPosture::unset(),
     })
 }
 
-fn normalise_tls_version(value: &str) -> Result<String, ApiError> {
+pub(crate) fn normalise_tls_version(value: &str) -> Result<String, ApiError> {
     tls_version::normalise(value).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "unsupported TLS version '{value}' (supported: {})",
@@ -2041,6 +2118,9 @@ async fn list(
             site::Column::OriginVerifyCert,
             site::Column::DownstreamTimeoutSecs,
             site::Column::ResponseReplace,
+            site::Column::ProxyTrustInheritGlobal,
+            site::Column::DownstreamTimeoutInheritGlobal,
+            site::Column::CacheTypePolicyInheritGlobal,
             site::Column::CreatedAt,
             site::Column::UpdatedAt,
         ])
@@ -2051,12 +2131,33 @@ async fn list(
 
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(pagination.index()).await?;
+    let globals = crate::api::global_policies::load(&state.db).await?;
 
     Ok(Json(Page::new(
-        rows.into_iter().map(SiteResponse::from).collect(),
+        rows.into_iter()
+            .map(|row| resolve_site_list_row(row, &globals))
+            .collect(),
         total,
         pagination,
     )))
+}
+
+fn resolve_site_list_row(
+    mut row: SiteListRow,
+    globals: &crate::models::global_policy_defaults::Model,
+) -> SiteResponse {
+    if row.proxy_trust_inherit_global {
+        let g = globals.parsed_proxy_trust();
+        row.trust_proxy_headers = g.trust_proxy_headers;
+        row.trusted_header = g.trusted_header;
+        row.trust_last_hop = g.trust_last_hop;
+        row.trusted_proxy_ranges = g.trusted_proxy_ranges;
+        row.trusted_proxy_group_ids = g.trusted_proxy_group_ids;
+    }
+    if row.downstream_timeout_inherit_global {
+        row.downstream_timeout_secs = globals.downstream_timeout_secs;
+    }
+    SiteResponse::from(row)
 }
 
 /// `POST /api/v1/sites`
@@ -2068,7 +2169,11 @@ async fn create(
     require_write(&current)?;
     let model = create_site_for_user(&state.db, current.id, payload).await?;
     notify_config_changed(&state, model.id, Some(&current.email)).await;
-    Ok((StatusCode::CREATED, Json(SiteResponse::from(model))).into_response())
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_site_fields(&model, &globals);
+    Ok((StatusCode::CREATED, Json(SiteResponse::from(resolved)))
+        .into_response())
 }
 
 pub(crate) async fn create_site_for_user(
@@ -2137,6 +2242,10 @@ pub(crate) async fn create_site_for_user(
         downstream_timeout_secs: Set(downstream_timeout_secs),
         // Nothing is replaced until the operator configures a policy.
         response_replace: Set(None),
+        // Newly created sites inherit global policy defaults out of the box.
+        proxy_trust_inherit_global: Set(true),
+        downstream_timeout_inherit_global: Set(true),
+        cache_type_policy_inherit_global: Set(true),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
@@ -2234,10 +2343,17 @@ pub(crate) async fn create_site_for_user(
         // New sites serve both protocols; HTTP/2 is what makes them faster.
         http1_enabled: Set(true),
         http2_enabled: Set(true),
+        tls_policy_inherit_global: Set(true),
         created_at: Set(timestamp),
     }
     .insert(db)
     .await?;
+
+    if let Err(err) =
+        crate::api::global_policies::seed_new_site_inheritance(db, id).await
+    {
+        tracing::error!(%id, error = %err, "failed to seed policy inheritance rows");
+    }
 
     tracing::info!(%id, %domain, upstream = %upstream_address, owner = %owner_id, "site created");
 
@@ -2906,11 +3022,17 @@ async fn show(
         .order_by_desc(site_upstreams::Column::Weight)
         .all(&state.db)
         .await?;
-    let ssl = site_ssl::Entity::find()
-        .filter(site_ssl::Column::SiteId.eq(id))
-        .one(&state.db)
-        .await?
-        .map(SslResponse::from);
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved_site =
+        crate::api::global_policies::resolve_site_fields(&model, &globals);
+    let ssl = crate::api::global_policies::resolve_ssl(
+        site_ssl::Entity::find()
+            .filter(site_ssl::Column::SiteId.eq(id))
+            .one(&state.db)
+            .await?,
+        &globals,
+    )
+    .map(SslResponse::from);
 
     let rule_count = rule::Entity::find()
         .filter(rule::Column::SiteId.eq(id))
@@ -2930,7 +3052,7 @@ async fn show(
         .await?;
 
     Ok(Json(SiteDetail {
-        site: model.into(),
+        site: resolved_site.into(),
         upstreams,
         ssl,
         rule_count,
@@ -2957,7 +3079,18 @@ async fn update(
         .is_some_and(|domain| !domain.trim().is_empty())
         || payload.alternate_domains.is_some();
 
+    let previous_proxy_inherit = model.proxy_trust_inherit_global;
+    let previous_timeout_inherit = model.downstream_timeout_inherit_global;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+
     let mut active: site::ActiveModel = model.into();
+    apply_site_inheritance_transitions(
+        &mut active,
+        previous_proxy_inherit,
+        previous_timeout_inherit,
+        &payload,
+        &globals,
+    );
     if let Some(name) = non_empty(&payload.name) {
         if name.len() > 100 {
             return Err(ApiError::BadRequest(
@@ -3117,12 +3250,63 @@ async fn update(
         (0, 0)
     };
 
+    let resolved =
+        crate::api::global_policies::resolve_site_fields(&updated, &globals);
     Ok(Json(SiteUpdateResponse {
-        site: updated.into(),
+        site: resolved.into(),
         listener_restart_required: listeners_changed,
         restart_commands_sent,
         restart_commands_queued,
     }))
+}
+
+/// Applies `proxy_trust_inherit_global` and `downstream_timeout_inherit_global`
+/// transitions onto `active`, snapshotting global defaults when a site detaches
+/// so omitted fields preserve the previous effective values.
+fn apply_site_inheritance_transitions(
+    active: &mut site::ActiveModel,
+    previous_proxy_inherit: bool,
+    previous_timeout_inherit: bool,
+    payload: &UpdateSiteRequest,
+    globals: &crate::models::global_policy_defaults::Model,
+) {
+    let editing_proxy = payload.trust_proxy_headers.is_some()
+        || payload.trusted_header.is_some()
+        || payload.trust_last_hop.is_some()
+        || payload.trusted_proxy_ranges.is_some()
+        || payload.trusted_proxy_group_ids.is_some();
+    let target_proxy_inherit = match payload.proxy_trust_inherit_global {
+        Some(flag) => flag,
+        None if editing_proxy => false,
+        None => previous_proxy_inherit,
+    };
+    if previous_proxy_inherit && !target_proxy_inherit {
+        let g = globals.parsed_proxy_trust();
+        active.trust_proxy_headers = Set(g.trust_proxy_headers);
+        active.trusted_header = Set(g.trusted_header);
+        active.trust_last_hop = Set(g.trust_last_hop);
+        active.trusted_proxy_ranges = Set(g.trusted_proxy_ranges);
+        active.trusted_proxy_group_ids = Set(g.trusted_proxy_group_ids);
+    }
+    if target_proxy_inherit != previous_proxy_inherit {
+        active.proxy_trust_inherit_global = Set(target_proxy_inherit);
+    }
+
+    let target_timeout_inherit = match payload.downstream_timeout_inherit_global
+    {
+        Some(flag) => flag,
+        None if payload.downstream_timeout_secs.is_some() => false,
+        None => previous_timeout_inherit,
+    };
+    if previous_timeout_inherit
+        && !target_timeout_inherit
+        && payload.downstream_timeout_secs.is_none()
+    {
+        active.downstream_timeout_secs = Set(globals.downstream_timeout_secs);
+    }
+    if target_timeout_inherit != previous_timeout_inherit {
+        active.downstream_timeout_inherit_global = Set(target_timeout_inherit);
+    }
 }
 
 /// `DELETE /api/v1/sites/{site_id}`
@@ -3836,7 +4020,11 @@ async fn show_ssl(
         .filter(site_ssl::Column::SiteId.eq(id))
         .one(&state.db)
         .await?;
-    Ok(Json(row.map(SslResponse::from)))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    Ok(Json(
+        crate::api::global_policies::resolve_ssl(row, &globals)
+            .map(SslResponse::from),
+    ))
 }
 
 /// `PUT /api/v1/sites/{site_id}/ssl` — creates or replaces the site's TLS entry.
@@ -4018,6 +4206,7 @@ async fn upsert_ssl(
                 always_use_https: Set(false),
                 http1_enabled: Set(true),
                 http2_enabled: Set(true),
+                tls_policy_inherit_global: Set(false),
                 created_at: Set(Utc::now()),
             };
             posture.apply_to(&mut active);
@@ -4032,7 +4221,11 @@ async fn upsert_ssl(
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(model.into()))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_ssl(Some(model.clone()), &globals)
+            .unwrap_or(model);
+    Ok(Json(resolved.into()))
 }
 
 /// `DELETE /api/v1/sites/{site_id}/ssl`
@@ -5250,6 +5443,7 @@ mod tests {
             always_use_https: false,
             http1_enabled: true,
             http2_enabled: false,
+            tls_policy_inherit_global: false,
             created_at: Utc::now(),
         };
         let response = SslResponse::from(model);
@@ -6352,6 +6546,9 @@ mod tests {
             origin_verify_cert: Some(true),
             downstream_timeout_secs: 30,
             response_replace: None,
+            proxy_trust_inherit_global: false,
+            downstream_timeout_inherit_global: false,
+            cache_type_policy_inherit_global: false,
             created_at: timestamp,
             updated_at: timestamp,
         };
