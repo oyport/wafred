@@ -10,7 +10,7 @@
 - 另外 15 条正常样本的实际字节数超过它们声明的 `Content-Length`，代理拒绝额外数据并返回 HTTP 500。修正回放器以声明长度截断后，四档全量测试的 HTTP 500 均为 0；这不是 WAF 的 15 条误拦截。
 - 对原始 WAFred 二进制使用同一修正回放器做 Strict 与 Strict + body 对照：候选分别新增拦截 1 条和 2 条攻击，没有丢失已有命中，也没有增加正常样本误拦或质询。
 - 完成四档各 33,877 条全量回放、四档 gzip 套件、自签证书 HTTPS 和 20 条漏报/27 条误报固定集。HTTP 与 HTTPS 的规则探针均按预期返回。
-- `.64` 上现有 all-in-one 生产进程 PID 25940 未停止、修改或替换。候选构建仅在隔离进程中测试，尚未部署。
+- `waf-node` 上现有 all-in-one 生产进程未停止、修改或替换。候选构建仅在隔离进程中测试，尚未部署。
 
 ## 被测对象与隔离环境
 
@@ -24,14 +24,14 @@
 
 五台 Debian 13 虚拟机均为 12 vCPU、约 7.7 GiB 内存和 20 GB 虚拟磁盘：
 
-| 地址 | 用途 |
+| 节点 | 用途 |
 |---|---|
-| `192.168.6.64` | 已部署 WAFred；本轮另起隔离测试进程 |
-| `192.168.6.67` | HTTP 模拟源站 `:6199` |
-| `192.168.6.68`、`192.168.6.69` | 并发负载发生器 |
-| `192.168.6.70` | 结果归档 |
+| `waf-node` | 已部署 WAFred；本轮另起隔离测试进程 |
+| `origin-node` | HTTP 模拟源站 `:6199` |
+| `loadgen-1`、`loadgen-2` | 并发负载发生器 |
+| `archive-node` | 结果归档 |
 
-全量请求回放在 `.64` 上通过隔离 listener `127.0.0.1:6188` 转发到 `.67:6199`。`run_suite.sh` 在每轮测试后关闭它自己启动的 WAF/模拟源站；完成后仅 `.64` 生产 listener `:18080`、`:18443` 仍由 PID 25940 监听。
+全量请求回放在 `waf-node` 上通过隔离 listener `127.0.0.1:6188` 转发到 `origin-node:6199`。`run_suite.sh` 在每轮测试后关闭它自己启动的 WAF/模拟源站；完成后仅 `waf-node` 生产 listener `:18080`、`:18443` 保持原状监听。
 
 ## 漏拦截归因与修复
 
@@ -109,7 +109,7 @@ Strict + body 中剩余 26 条没有得到 403/503：23 条得到 200、2 条被
 | HTTPS 未声明类型 SQLi 表单 | 403 |
 | HTTPS Base64 JavaScript 路径 | 403 |
 
-证书 SHA-256 指纹：`B5:96:65:AB:6C:CB:AA:FE:81:83:CE:7F:48:3E:F5:5E:C4:CA:1E:D3:CD:A7:38:6A:D7:60:81:46:DE:33:92:43`。TLS 在 WAFred 终止，上游 `.67:6199` 为 HTTP 模拟源站。本轮证明 TLS 入口、SNI/SAN、证书信任行为和解密后规则检测正常；没有测试 WAF 到上游的 TLS 或公网证书链。
+证书 SHA-256 指纹：`B5:96:65:AB:6C:CB:AA:FE:81:83:CE:7F:48:3E:F5:5E:C4:CA:1E:D3:CD:A7:38:6A:D7:60:81:46:DE:33:92:43`。TLS 在 WAFred 终止，上游 `origin-node:6199` 为 HTTP 模拟源站。本轮证明 TLS 入口、SNI/SAN、证书信任行为和解密后规则检测正常；没有测试 WAF 到上游的 TLS 或公网证书链。
 
 ## 其他防火墙数据对比
 
@@ -143,7 +143,7 @@ Strict + body 中剩余 26 条没有得到 403/503：23 条得到 200、2 条被
 
 ## 结果归档
 
-完整候选测试结果位于 `.70` 的 `/opt/wafred-bench-results/20261122-wafred-candidate-fix/`。归档包含逐样本 JSONL、摘要、运行元数据、候选二进制、源码/文档快照和 HTTPS 输出，不包含 TLS 私钥。归档校验值：
+完整候选测试结果位于 `archive-node` 的 `/opt/wafred-bench-results/20261122-wafred-candidate-fix/`。归档包含逐样本 JSONL、摘要、运行元数据、候选二进制、源码/文档快照和 HTTPS 输出，不包含 TLS 私钥。归档校验值：
 
 | 文件 | 内容 | SHA-256 |
 |---|---|---|
@@ -152,4 +152,4 @@ Strict + body 中剩余 26 条没有得到 403/503：23 条得到 200、2 条被
 | `source.zip` | 本轮相关代码、README、方案、简要报告、站点文案和 SVG 快照（不含本完整报告） | `12cbc25f67a4c6b381d9e94e280a30ae75a3e4e66790385b75b469a5d0450a3b` |
 | `server.crt` | HTTPS 自签证书公钥证书 | `f2056bd4fffe3d8ee361056e599b78ad390230f02cee2c5d9b4884f6dcb34ffe` |
 
-`SHA256SUMS.local.txt` 可在 `.70` 上逐项校验。旧归档 `/opt/wafred-bench-results/20261122-baseline/` 保持不变。
+`SHA256SUMS.local.txt` 可在 `archive-node` 上逐项校验。旧归档 `/opt/wafred-bench-results/20261122-baseline/` 保持不变。
