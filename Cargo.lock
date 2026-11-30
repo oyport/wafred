@@ -66,14 +66,15 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -208,9 +209,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arbitrary"
@@ -249,6 +250,12 @@ dependencies = [
  "cpufeatures 0.3.1",
  "password-hash",
 ]
+
+[[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
 name = "arrayvec"
@@ -455,9 +462,9 @@ dependencies = [
 
 [[package]]
 name = "aws-config"
-version = "1.13.3"
+version = "1.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a3a314ce5fe1e5bdfbc6495e5e1f9ad066d34e567b26c41864eef40c22bfe16"
+checksum = "dc9f8505240e2371ce912cb5b0c5f99754f32ba7187b77c6c6ba74b56f97f4fa"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -542,9 +549,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-route53"
-version = "1.138.0"
+version = "1.139.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f9cf0958667f39455684c3f8a54959f1ee01cb200e75ff92b8fa22edca63f62"
+checksum = "891dd6699c7c7dd5888ca23613ac3ada42167a1f2aaf35fbbe99d6c0520713e8"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -567,9 +574,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.128.0"
+version = "1.129.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29c357588cdf8c9ae96c0d9930fff757f9b678d06b8f68d8e37a1278fe034912"
+checksum = "801a8310fa3cb59c4f74679421170c2a93b3e91ccb02f9e1305cc99f4dc5aaa6"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -607,7 +614,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "percent-encoding",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "time",
  "tracing",
 ]
@@ -1361,9 +1368,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1371,9 +1378,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1590,9 +1597,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -2780,9 +2787,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c480823ed7c2c5d0f09c41020cb6b7c28029ce60ec42dc942158dcf22f8e0a4d"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "cfg-if",
@@ -2804,9 +2811,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
  "idna",
@@ -2824,9 +2831,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f3da5255c95d5a716857d54b5b8f4e8d67c3484d3beaaaae2ce25063b3ba981"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -4758,7 +4765,7 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "uuid",
 ]
 
@@ -4959,7 +4966,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "snafu",
  "tempfile",
  "tokio",
@@ -4986,7 +4993,6 @@ dependencies = [
  "path-absolutize",
  "pingap-core",
  "pingora",
- "wafred-profiler",
  "pretty_assertions",
  "prometheus",
  "scopeguard",
@@ -4999,6 +5005,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "wafred-profiler",
  "walkdir",
 ]
 
@@ -5300,18 +5307,13 @@ dependencies = [
  "pingap-core",
  "pingap-util",
  "pingora",
- "wafred-agent",
- "wafred-challenge",
- "wafred-profiler",
- "wafred-proto",
- "wafred-waf",
  "pretty_assertions",
  "rand 0.10.4",
  "regex",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "smallvec",
  "snafu",
  "substring",
@@ -5325,6 +5327,11 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "wafred-agent",
+ "wafred-challenge",
+ "wafred-profiler",
+ "wafred-proto",
+ "wafred-waf",
  "zstd",
 ]
 
@@ -5354,7 +5361,6 @@ dependencies = [
  "pingap-upstream",
  "pingap-util",
  "pingora",
- "wafred-profiler",
  "pretty_assertions",
  "scopeguard",
  "snafu",
@@ -5362,6 +5368,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "wafred-profiler",
 ]
 
 [[package]]
@@ -5744,168 +5751,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wafred-agent"
-version = "1.0.7"
-dependencies = [
- "anyhow",
- "arc-swap",
- "chrono",
- "crc32fast",
- "dashmap 6.2.1",
- "ipnet",
- "pingap-cache",
- "pingap-core",
- "pingap-upstream",
- "wafred-profiler",
- "wafred-proto",
- "prost-types",
- "rand 0.10.4",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "tokio-stream",
- "toml",
- "tonic",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "wafred-tunnel",
-]
-
-[[package]]
-name = "wafred-challenge"
-version = "1.0.7"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "chrono",
- "hex",
- "hmac 0.13.0",
- "wafred-waf",
- "rand 0.10.4",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tracing",
-]
-
-[[package]]
-name = "wafred-profiler"
-version = "1.0.7"
-dependencies = [
- "pretty_assertions",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "wafred-proto"
-version = "1.0.7"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "wafred-server"
-version = "1.0.7"
-dependencies = [
- "anyhow",
- "arc-swap",
- "argon2",
- "async-trait",
- "axum",
- "base64 0.23.1",
- "bcrypt",
- "chrono",
- "chrono-tz",
- "futures-util",
- "hex",
- "hmac 0.13.0",
- "ipnet",
- "jsonwebtoken",
- "lettre",
- "maxminddb",
- "passkey-server",
- "pingap-config",
- "wafred-challenge",
- "wafred-profiler",
- "wafred-proto",
- "wafred-system",
- "wafred-waf",
- "pretty_assertions",
- "prost",
- "prost-types",
- "rand 0.10.4",
- "rcgen",
- "regex",
- "reqwest 0.13.5",
- "ring",
- "rust-embed",
- "rustls",
- "rustls-pemfile",
- "sea-orm",
- "sea-orm-migration",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "sysinfo",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "toml",
- "tonic",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "urlencoding",
- "uuid",
- "wafred-tunnel",
- "x509-parser 0.18.1",
- "zstd",
-]
-
-[[package]]
-name = "wafred-system"
-version = "1.0.7"
-dependencies = [
- "bytesize",
- "memory-stats",
- "pretty_assertions",
- "serde",
- "serde_json",
- "sysinfo",
-]
-
-[[package]]
-name = "wafred-waf"
-version = "1.0.7"
-dependencies = [
- "ahash",
- "aho-corasick",
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "flate2",
- "ipnet",
- "once_cell",
- "wafred-profiler",
- "regex",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
 name = "pkcs1"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6028,13 +5873,15 @@ checksum = "17e0a4425d076f0718b820673a38fbf3747080c61017eeb0dd79bc7e472b8bb8"
 
 [[package]]
 name = "prefix-trie"
-version = "0.8.4"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
 dependencies = [
+ "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
+ "smallvec",
 ]
 
 [[package]]
@@ -6237,9 +6084,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.256"
+version = "2.1.268"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39aa082f2912d769ed2960bb49d543d0d64402f9dd8a756745966cbea1684360"
+checksum = "41c5590d81b765c004bd1e082464d2b3a226b6d3777f345e57d9ef62c80d666c"
 dependencies = [
  "psl-types",
 ]
@@ -6865,7 +6712,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "mime_guess",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "walkdir",
 ]
 
@@ -7569,9 +7416,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -7670,9 +7517,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
@@ -8152,12 +7999,12 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
 dependencies = [
  "bitflags",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "system-configuration-sys",
 ]
 
@@ -8421,9 +8268,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.1+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap 2.14.2",
  "serde_core",
@@ -8457,9 +8304,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.4",
 ]
@@ -8956,9 +8803,9 @@ dependencies = [
 
 [[package]]
 name = "vergen"
-version = "10.0.4"
+version = "10.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f46299131ce897c3740a03d2ee49ef3e977e21e355a6d3885f9eae22e5d62bf2"
+checksum = "a1e657ec41dc2e06c78ab6f8228914c6e8c4b604b485d8f7436f4081e8565938"
 dependencies = [
  "anyhow",
  "bon",
@@ -8969,9 +8816,9 @@ dependencies = [
 
 [[package]]
 name = "vergen-git2"
-version = "10.0.4"
+version = "10.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b1e8f2b73106ec4a053c968e748faa842a5feed1e182d0fc7d92d2879a575d4"
+checksum = "d32a1b5f12a10d60d98aec8839bc4b90f75b79d96e3522a693436cb030aae261"
 dependencies = [
  "anyhow",
  "bon",
@@ -8984,9 +8831,9 @@ dependencies = [
 
 [[package]]
 name = "vergen-lib"
-version = "10.0.4"
+version = "10.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e12cbbddb1486ac56915be42972cd30a273e3872d9f98ac9fdb6ac41115f7d5"
+checksum = "d7693a14090017adc8eac3c3af50fa3b502b567e85b9f524ee089be122021d50"
 dependencies = [
  "anyhow",
  "bon",
@@ -9049,9 +8896,6 @@ dependencies = [
  "pingap-util",
  "pingap-webhook",
  "pingora",
- "wafred-agent",
- "wafred-server",
- "wafred-system",
  "pretty_assertions",
  "rcgen",
  "regex",
@@ -9061,7 +8905,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_qs",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "snafu",
  "substring",
  "sysinfo",
@@ -9076,7 +8920,153 @@ dependencies = [
  "uuid",
  "vergen",
  "vergen-git2",
+ "wafred-agent",
+ "wafred-server",
+ "wafred-system",
  "wafred-tunnel",
+]
+
+[[package]]
+name = "wafred-agent"
+version = "1.0.7"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "chrono",
+ "crc32fast",
+ "dashmap 6.2.1",
+ "ipnet",
+ "pingap-cache",
+ "pingap-core",
+ "pingap-upstream",
+ "prost-types",
+ "rand 0.10.4",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wafred-profiler",
+ "wafred-proto",
+ "wafred-tunnel",
+]
+
+[[package]]
+name = "wafred-challenge"
+version = "1.0.7"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "hex",
+ "hmac 0.13.0",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tracing",
+ "wafred-waf",
+]
+
+[[package]]
+name = "wafred-profiler"
+version = "1.0.7"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "wafred-proto"
+version = "1.0.7"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "wafred-server"
+version = "1.0.7"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bcrypt",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hex",
+ "hmac 0.13.0",
+ "ipnet",
+ "jsonwebtoken",
+ "lettre",
+ "maxminddb",
+ "passkey-server",
+ "pingap-config",
+ "pretty_assertions",
+ "prost",
+ "prost-types",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest 0.13.5",
+ "ring",
+ "rust-embed",
+ "rustls",
+ "rustls-pemfile",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "urlencoding",
+ "uuid",
+ "wafred-challenge",
+ "wafred-profiler",
+ "wafred-proto",
+ "wafred-system",
+ "wafred-tunnel",
+ "wafred-waf",
+ "x509-parser 0.18.1",
+ "zstd",
+]
+
+[[package]]
+name = "wafred-system"
+version = "1.0.7"
+dependencies = [
+ "bytesize",
+ "memory-stats",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sysinfo",
 ]
 
 [[package]]
@@ -9089,7 +9079,6 @@ dependencies = [
  "futures",
  "hex",
  "hyper-util",
- "wafred-proto",
  "rand 0.10.4",
  "rcgen",
  "ring",
@@ -9097,7 +9086,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "tempfile",
  "time",
  "tokio",
@@ -9108,15 +9097,35 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "wafred-proto",
  "x509-parser 0.18.1",
  "yamux",
 ]
 
 [[package]]
+name = "wafred-waf"
+version = "1.0.7"
+dependencies = [
+ "ahash",
+ "aho-corasick",
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "flate2",
+ "ipnet",
+ "once_cell",
+ "regex",
+ "serde",
+ "serde_json",
+ "tracing",
+ "wafred-profiler",
+]
+
+[[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
@@ -9834,27 +9843,27 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5020ab8f27bfc0024ad0a07aed6bf022a16208f479686fbed4fdd0c85eb0b3"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.3.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9ea9cc2576c2fcc104e9cec04f46e3ede564f4fbc206831e4ef7e859a4140d"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",
