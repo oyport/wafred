@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [WAFred 1.0.8] - 2026-12-05
+
+### Added
+
+- Synced product fixes and features through PingWAF `v0.33.27`: named IP-group
+  expressions, agent tags and scoped site delivery, deployment and per-site
+  TLS post-quantum settings with live posture reporting, forwarded-header
+  controls, route error pages, Telegram notifications, response compression,
+  image optimization and Hurricane Electric DNS-01.
+- Added site-level response compression and image optimization controls while
+  retaining WAFred's existing Rainbow DNS provider and policy inheritance.
+
+### Fixed
+
+- Applied upstream TLS posture, ACME zone selection, large IP-group editor,
+  compression stream handling, agent enrollment and protocol-size fixes.
+- Kept WAFred's schema history append-only by assigning the upstream migrations
+  new identifiers `114`–`125`; restored WAFred package, command, path, header,
+  environment, and installer naming where upstream used PingWAF identifiers.
+
 ## [WAFred 1.0.7] - 2026-11-28
 
 ### Fixed

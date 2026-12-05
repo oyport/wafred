@@ -1,4 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react'
+import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -15,12 +16,15 @@ import {
   PencilSimple,
   Warning,
   Globe,
+  DownloadSimple,
+  X,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
 import { Card, CardBody } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
+import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
 import { Table, type Column } from '@/components/ui/Table'
@@ -28,6 +32,7 @@ import { Tabs } from '@/components/ui/Tabs'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { AgentProbePanel } from '@/components/agents/AgentProbePanel'
+import { TlsBadge } from '@/components/ssl/TlsBadge'
 import { TunnelsTab } from '@/pages/tunnels/TunnelsTab'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
@@ -35,6 +40,7 @@ import { ErrorState } from '@/components/ErrorState'
 import { errorMessage } from '@/api/errors'
 import { AGENT_STATUSES, agentKeys, agentsApi, countByStatus } from '@/api/agents'
 import { systemApi } from '@/api/system'
+import { sslApi, sslKeys } from '@/api/ssl'
 import { analyticsApi } from '@/api/analytics'
 import { useCanWrite, useDebouncedValue, useNow, useSitesList } from '@/hooks'
 import { cn } from '@/lib/utils'
@@ -73,6 +79,7 @@ export function AgentsPage() {
   const debouncedSearch = useDebouncedValue(search.trim(), 350)
   const [statusFilter, setStatusFilter] = useState('')
   const [siteFilter, setSiteFilter] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
   const [detail, setDetail] = useState<Agent | null>(null)
   const [pendingDelete, setPendingDelete] = useState<Agent | null>(null)
   const [renameAgent, setRenameAgent] = useState<Agent | null>(null)
@@ -89,6 +96,7 @@ export function AgentsPage() {
   const [enrollOpen, setEnrollOpen] = useState(false)
   const [createTunnelOpen, setCreateTunnelOpen] = useState(false)
   const [enrollName, setEnrollName] = useState('')
+  const [enrollServerUrl, setEnrollServerUrl] = useState('')
   const [enrollResult, setEnrollResult] = useState<AgentEnrollResponse | null>(null)
 
   const { data: sites } = useSitesList()
@@ -108,7 +116,24 @@ export function AgentsPage() {
     refetchInterval: REFRESH_MS,
   })
 
-  const agents = useMemo(() => agentsQuery.data?.items ?? [], [agentsQuery.data])
+  const agents = useMemo(() => {
+    const items = agentsQuery.data?.items ?? []
+    return tagFilter
+      ? items.filter((agent) => agent.tags.includes(tagFilter))
+      : items
+  }, [agentsQuery.data, tagFilter])
+
+  /** Tag options come from the unfiltered page so filtering never hides one. */
+  const tagOptions = useMemo(() => {
+    const values = new Set<string>()
+    for (const agent of agentsQuery.data?.items ?? []) {
+      for (const tag of agent.tags) values.add(tag)
+    }
+    return [
+      { value: '', label: t('pages.agents.anyTag') },
+      ...[...values].sort().map((tag) => ({ value: tag, label: tag })),
+    ]
+  }, [agentsQuery.data, t])
   const total = agentsQuery.data?.total ?? 0
   const counts = useMemo(() => countByStatus(agents), [agents])
 
@@ -136,12 +161,26 @@ export function AgentsPage() {
   })
 
   const submitEnroll = () => {
-    enroll.mutate({ name: enrollName.trim() || undefined })
+    enroll.mutate({
+      name: enrollName.trim() || undefined,
+      // Omitted, the server derives the endpoint from the dashboard host; a
+      // value here is validated server-side before it reaches the command.
+      server_url: enrollServerUrl.trim() || undefined,
+    })
+  }
+
+  /** Best guess for the gRPC endpoint, editable before the command is built. */
+  const defaultServerUrl = () => {
+    const raw = typeof window === 'undefined' ? '' : window.location.hostname
+    // An IPv6 literal has to stay bracketed in the URL the server validates.
+    const host = raw.includes(':') && !raw.startsWith('[') ? `[${raw}]` : raw
+    return `https://${host || 'localhost'}:9090`
   }
 
   const openEnroll = () => {
     enroll.reset()
     setEnrollName('')
+    setEnrollServerUrl(defaultServerUrl())
     setEnrollResult(null)
     setEnrollOpen(true)
   }
@@ -164,6 +203,17 @@ export function AgentsPage() {
     } catch {
       toast.error(t('pages.agents.copyFailed'))
     }
+  }
+
+  /** Saves the control-plane trust anchor the command pins. */
+  const downloadPem = (filename: string, pem: string) => {
+    const blob = new Blob([pem], { type: 'application/x-pem-file' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    URL.revokeObjectURL(url)
   }
 
   const openRename = (agent: Agent) => {
@@ -242,6 +292,88 @@ export function AgentsPage() {
       toast.error(t('pages.agents.acmeIssuerFailed'), errorMessage(error))
     },
   })
+
+  /** Pending switch confirmation for the ACME issuer role. */
+  const [pendingIssuer, setPendingIssuer] = useState<boolean | null>(null)
+  /**
+   * Unsaved tag edit. Keyed by agent id so a detail refresh (a mutation
+   * returning the updated row) does not silently reset what is being typed.
+   */
+  const [tagDraft, setTagDraft] = useState<{ id: string; tags: string[] } | null>(
+    null,
+  )
+  const [tagInput, setTagInput] = useState('')
+
+  const draftTags = useMemo(() => {
+    if (!detail) return []
+    return tagDraft && tagDraft.id === detail.id ? tagDraft.tags : detail.tags
+  }, [detail, tagDraft])
+
+  const saveTags = useMutation({
+    mutationFn: ({ id, tags }: { id: string; tags: string[] }) =>
+      agentsApi.update(id, { tags }),
+    onSuccess: (agent) => {
+      toast.success(t('pages.agents.tagsSaved'), displayName(agent))
+      setTagDraft(null)
+      setTagInput('')
+      setDetail((prev) => (prev?.id === agent.id ? agent : prev))
+      invalidate()
+    },
+    onError: (error) => {
+      toast.error(t('pages.agents.tagsFailed'), errorMessage(error))
+    },
+  })
+
+  const addTag = () => {
+    if (!detail) return
+    const value = tagInput.trim().toLowerCase()
+    if (!value) return
+    setTagDraft({
+      id: detail.id,
+      tags: [...draftTags.filter((tag) => tag !== value), value],
+    })
+    setTagInput('')
+  }
+
+  // Certificates that depend on the open agent: those designated to it, plus
+  // pending orders for the sites it serves. One list read serves both the
+  // dependency summary and the "no issuer" banner.
+  const certsQuery = useQuery({
+    queryKey: sslKeys.global({ page_size: 200 }),
+    queryFn: () => sslApi.listAll({ page_size: 200 }),
+    enabled: detail !== null,
+  })
+
+  const agentCerts = useMemo(() => {
+    if (!detail) return []
+    const items = certsQuery.data?.items ?? []
+    return items.filter(
+      (cert) =>
+        cert.acme_issuer_agent_id === detail.id ||
+        (cert.status === 'pending' &&
+          Boolean(cert.site_id) &&
+          (detail.site_scope === 'all' ||
+            detail.site_ids.includes(cert.site_id as string))),
+    )
+  }, [certsQuery.data, detail])
+
+  /**
+   * A pending order this node serves that no serving agent can issue. When one
+   * exists, the order can never run and the site stays on its self-signed
+   * leaf — the banner offers the one-click fix right here.
+   */
+  const unissuablePending = useMemo(() => {
+    const items = agentsQuery.data?.items ?? []
+    return agentCerts.find((cert) => {
+      if (cert.status !== 'pending' || !cert.site_id) return false
+      const serving = items.filter(
+        (agent) =>
+          agent.site_scope === 'all' ||
+          agent.site_ids.includes(cert.site_id as string),
+      )
+      return !serving.some((agent) => agent.acme_issuer)
+    })
+  }, [agentCerts, agentsQuery.data])
 
   const remove = useMutation({
     mutationFn: (id: string) => agentsApi.remove(id),
@@ -408,6 +540,47 @@ export function AgentsPage() {
           </Badge>
         </span>
       ),
+    },
+    {
+      key: 'role',
+      header: t('pages.agents.agentRole'),
+      accessor: (a) => (a.acme_issuer ? 1 : 0),
+      width: '1%',
+      cell: (a) => (
+        <Badge
+          tone={a.acme_issuer ? 'brand' : 'neutral'}
+          size="sm"
+          dot
+          title={t('pages.agents.acmeIssuerHint')}
+        >
+          {a.acme_issuer
+            ? t('pages.agents.agentRoleIssuer')
+            : t('pages.agents.agentRoleConsumer')}
+        </Badge>
+      ),
+    },
+    {
+      key: 'tags',
+      header: t('pages.agents.tags'),
+      accessor: (a) => a.tags.join(','),
+      width: '1%',
+      cell: (a) =>
+        a.tags.length === 0 ? (
+          <span className="text-xs text-fg-subtle">—</span>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1">
+            {a.tags.slice(0, 2).map((tag) => (
+              <Badge key={tag} tone="neutral" size="sm">
+                {tag}
+              </Badge>
+            ))}
+            {a.tags.length > 2 && (
+              <span className="text-xs text-fg-subtle">
+                +{a.tags.length - 2}
+              </span>
+            )}
+          </div>
+        ),
     },
     {
       key: 'heartbeat',
@@ -664,6 +837,13 @@ export function AgentsPage() {
             options={siteOptions}
             onChange={(e) => setSiteFilter(e.target.value)}
           />
+          <Select
+            aria-label={t('pages.agents.tags')}
+            className="h-9 w-40"
+            value={tagFilter}
+            options={tagOptions}
+            onChange={(e) => setTagFilter(e.target.value)}
+          />
           <div className="ml-auto">
             <Button
               variant="ghost"
@@ -692,12 +872,12 @@ export function AgentsPage() {
                   className="py-14"
                   icon={<Desktop weight="duotone" className="h-8 w-8" />}
                   title={
-                    search || statusFilter || siteFilter
+                    search || statusFilter || siteFilter || tagFilter
                       ? t('pages.agents.noResults')
                       : t('pages.agents.empty')
                   }
                   description={
-                    search || statusFilter || siteFilter
+                    search || statusFilter || siteFilter || tagFilter
                       ? t('pages.agents.noResultsDescription')
                       : t('pages.agents.emptyDescription')
                   }
@@ -791,6 +971,41 @@ export function AgentsPage() {
       >
         {detail && (
           <div className="flex flex-col gap-4">
+            {unissuablePending && (
+              <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[13px] text-fg">
+                <span className="flex items-start gap-2">
+                  <Warning
+                    weight="duotone"
+                    className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning"
+                  />
+                  {t('pages.agents.noIssuerBanner', {
+                    domain: unissuablePending.domain,
+                  })}
+                </span>
+                <div className="flex flex-wrap items-center gap-2 pl-6">
+                  {canWrite && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={setAcmeIssuer.isPending}
+                      onClick={() => setPendingIssuer(true)}
+                    >
+                      {t('pages.agents.setIssuerNow')}
+                    </Button>
+                  )}
+                  <Link
+                    to={
+                      unissuablePending.site_id
+                        ? `/ssl?site=${unissuablePending.site_id}&new=1&mode=manual`
+                        : '/ssl'
+                    }
+                    className="text-xs font-medium text-link underline underline-offset-2"
+                  >
+                    {t('pages.agents.useUploadInstead')}
+                  </Link>
+                </div>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-2">
                 <span
@@ -817,6 +1032,21 @@ export function AgentsPage() {
                 <p className="min-w-0">
                   {t('pages.agents.configNotApplied')}{' '}
                   <span className="pw-mono break-words text-xs">{detail.status_reason}</span>
+                </p>
+              </div>
+            )}
+
+            {!detail.config_in_sync && detail.status === 'online' && !detail.status_reason && (
+              <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[13px] text-fg">
+                <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0" />
+                <p className="min-w-0">
+                  {t('pages.agents.configDrift')}{' '}
+                  <span className="pw-mono break-words text-xs">
+                    {t('pages.agents.configDriftDetail', {
+                      expected: detail.expected_config_hash ?? '—',
+                      reported: detail.config_hash ?? '—',
+                    })}
+                  </span>
                 </p>
               </div>
             )}
@@ -855,47 +1085,168 @@ export function AgentsPage() {
               />
             </div>
 
-            <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
-              <DetailRow
-                label={t('pages.agents.site')}
-                value={
-                  detail.site_scope === 'selected'
-                    ? detail.site_domains.length > 0
-                      ? detail.site_domains.join(', ')
-                      : t('pages.agents.noSites')
-                    : t('pages.agents.allSites')
-                }
-              />
-              <DetailRow
-                label={t('pages.agents.acmeIssuer')}
-                title={t('pages.agents.acmeIssuerHint')}
-                value={
-                  <span className="inline-flex items-center gap-2">
-                    <span>
-                      {detail.acme_issuer
-                        ? t('pages.agents.acmeIssuerYes')
-                        : t('pages.agents.acmeIssuerNo')}
-                    </span>
+            {/* Tags: the cluster labels tag-targeted sites follow. */}
+            <div className="rounded-lg border border-line bg-recessed/30 px-3 py-3">
+              <p className="text-[13px] font-medium text-fg">
+                {t('pages.agents.tagsTitle')}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-fg-subtle">
+                {t('pages.agents.tagsHint')}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {draftTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] text-fg"
+                  >
+                    {tag}
                     {canWrite && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        loading={setAcmeIssuer.isPending}
+                      <button
+                        type="button"
+                        aria-label={t('common.remove')}
                         onClick={() =>
-                          setAcmeIssuer.mutate({
+                          setTagDraft({
                             id: detail.id,
-                            value: !detail.acme_issuer,
+                            tags: draftTags.filter((item) => item !== tag),
                           })
                         }
                       >
-                        {detail.acme_issuer
-                          ? t('pages.agents.acmeIssuerDisable')
-                          : t('pages.agents.acmeIssuerEnable')}
-                      </Button>
+                        <X weight="bold" className="h-3 w-3" />
+                      </button>
                     )}
                   </span>
-                }
-              />
+                ))}
+                {draftTags.length === 0 && (
+                  <span className="text-xs text-fg-subtle">
+                    {t('pages.agents.tagsEmpty')}
+                  </span>
+                )}
+              </div>
+              {canWrite && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <input
+                    value={tagInput}
+                    list="agent-tag-suggestions"
+                    placeholder={t('pages.agents.tagPlaceholder')}
+                    aria-label={t('pages.agents.tagPlaceholder')}
+                    className="h-8 w-48 rounded-md border border-line bg-elevated px-2 text-[13px] text-fg outline-none focus:border-brand"
+                    onChange={(e) => setTagInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return
+                      e.preventDefault()
+                      addTag()
+                    }}
+                  />
+                  <datalist id="agent-tag-suggestions">
+                    {tagOptions
+                      .filter((option) => option.value)
+                      .map((option) => (
+                        <option key={option.value} value={option.value} />
+                      ))}
+                  </datalist>
+                  <Button size="sm" variant="ghost" onClick={addTag}>
+                    {t('common.add')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={saveTags.isPending}
+                    onClick={() =>
+                      saveTags.mutate({ id: detail.id, tags: draftTags })
+                    }
+                  >
+                    {t('common.save')}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Sites and certificates: the dependency chain the old dialog
+                hid behind a single "ACME issuer" row. */}
+            <div className="rounded-lg border border-line bg-recessed/30 px-3 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[13px] font-medium text-fg">
+                  {t('pages.agents.tlsSection')}
+                </p>
+                {canWrite && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => openSites(detail)}
+                    icon={<Globe weight="duotone" className="h-3.5 w-3.5" />}
+                  >
+                    {t('pages.agents.manageSites')}
+                  </Button>
+                )}
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-fg-subtle">
+                {detail.site_scope === 'selected'
+                  ? t('pages.agents.tlsSitesSelected', {
+                      count: detail.site_ids.length,
+                    })
+                  : t('pages.agents.tlsSitesAll')}
+              </p>
+
+              <div className="mt-3">
+                <Switch
+                  checked={detail.acme_issuer}
+                  disabled={!canWrite || setAcmeIssuer.isPending}
+                  onCheckedChange={(value) => setPendingIssuer(value)}
+                  label={t('pages.agents.acmeIssuerSwitch')}
+                  description={t('pages.agents.acmeIssuerHint')}
+                />
+              </div>
+
+              <div className="mt-3">
+                <p className="text-xs font-medium text-fg-subtle">
+                  {t('pages.agents.tlsDependencies')}
+                </p>
+                {agentCerts.length === 0 ? (
+                  <p className="mt-1 text-xs text-fg-subtle">
+                    {t('pages.agents.tlsDependenciesEmpty')}
+                  </p>
+                ) : (
+                  <ul className="mt-1 flex flex-col gap-1">
+                    {agentCerts.slice(0, 3).map((cert) => (
+                      <li
+                        key={cert.id}
+                        className="flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="pw-mono min-w-0 truncate text-fg">
+                          {cert.domain}
+                        </span>
+                        <Badge
+                          tone={
+                            cert.status === 'active'
+                              ? 'success'
+                              : cert.status === 'pending'
+                                ? 'info'
+                                : 'danger'
+                          }
+                          size="sm"
+                          dot
+                        >
+                          {t(
+                            `pages.sslGlobal.status_${cert.status}`,
+                            cert.status,
+                          )}
+                        </Badge>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {agentCerts.length > 3 && (
+                  <Link
+                    to="/ssl"
+                    className="mt-1 inline-block text-xs font-medium text-link underline underline-offset-2"
+                  >
+                    {t('pages.ssl.viewAllCertificates')}
+                  </Link>
+                )}
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
               <DetailRow label={t('pages.agents.publicIp')} value={detail.public_ip} mono />
               <DetailRow label={t('pages.agents.privateIp')} value={detail.private_ip} mono />
               <DetailRow label={t('pages.agents.ipAddress')} value={detail.ip_address} />
@@ -1007,6 +1358,11 @@ export function AgentsPage() {
               <DetailRow label={t('pages.agents.registeredAt')} value={formatDateTime(detail.registered_at)} />
               <DetailRow label={t('pages.agents.agentId')} value={detail.id} mono />
               <DetailRow label={t('pages.agents.configHash')} value={detail.config_hash} mono />
+              <DetailRow
+                label={t('pages.agents.expectedConfigHash')}
+                value={detail.expected_config_hash}
+                mono
+              />
               <DetailRow label={t('pages.agents.apiKeyId')} value={detail.api_key_id} mono />
             </dl>
 
@@ -1098,7 +1454,11 @@ export function AgentsPage() {
                     size="sm"
                     variant="ghost"
                     onClick={() =>
-                      setSelectedSiteIds((sites ?? []).map((site) => site.id))
+                      setSelectedSiteIds(
+                        (sites ?? [])
+                          .filter((site) => site.target_tags.length === 0)
+                          .map((site) => site.id),
+                      )
                     }
                   >
                     {t('pages.agents.selectAllSites')}
@@ -1118,31 +1478,63 @@ export function AgentsPage() {
                     {t('pages.agents.noSitesAvailable')}
                   </p>
                 ) : (
-                  (sites ?? []).map((site) => (
-                    <label
-                      key={site.id}
-                      className="flex cursor-pointer items-center gap-3 border-b border-line px-3 py-2 last:border-b-0 hover:bg-recessed"
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-4 w-4 accent-[var(--color-brand)]"
-                        checked={selectedSiteIds.includes(site.id)}
-                        onChange={() => toggleSite(site.id)}
-                      />
-                      <span className="min-w-0">
-                        <span className="pw-mono block truncate text-[13px] text-fg">
-                          {site.domain}
-                        </span>
-                        {site.name && site.name !== site.domain && (
-                          <span className="block truncate text-xs text-fg-subtle">
-                            {site.name}
-                          </span>
+                  (sites ?? []).map((site) => {
+                    // A tag-targeted site ignores the per-agent assignment;
+                    // checking it here would only look like it does something.
+                    const byTags = site.target_tags.length > 0
+                    return (
+                      <label
+                        key={site.id}
+                        className={cn(
+                          'flex items-center gap-3 border-b border-line px-3 py-2 last:border-b-0',
+                          byTags ? 'cursor-default' : 'cursor-pointer hover:bg-recessed',
                         )}
-                      </span>
-                    </label>
-                  ))
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-[var(--color-brand)]"
+                          checked={!byTags && selectedSiteIds.includes(site.id)}
+                          disabled={byTags}
+                          onChange={() => toggleSite(site.id)}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="pw-mono block truncate text-[13px] text-fg">
+                            {site.domain}
+                          </span>
+                          {site.name && site.name !== site.domain && (
+                            <span className="block truncate text-xs text-fg-subtle">
+                              {site.name}
+                            </span>
+                          )}
+                        </span>
+                        {byTags && (
+                          <Badge
+                            tone="brand"
+                            size="sm"
+                            dot
+                            title={site.target_tags.join(', ')}
+                          >
+                            {t('pages.agents.byTags')}
+                          </Badge>
+                        )}
+                        <TlsBadge tls={site.tls} />
+                      </label>
+                    )
+                  })
                 )}
               </div>
+              {selectedSiteIds.length > 0 && (
+                <p className="text-xs text-fg-subtle">
+                  {t('pages.agents.sitesTlsSummary', {
+                    count: selectedSiteIds.length,
+                    selfSigned: (sites ?? []).filter(
+                      (site) =>
+                        selectedSiteIds.includes(site.id) &&
+                        site.tls?.serving_self_signed,
+                    ).length,
+                  })}
+                </p>
+              )}
               {selectedSiteIds.length === 0 && (
                 <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/8 px-3 py-2 text-xs text-fg">
                   <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
@@ -1153,6 +1545,23 @@ export function AgentsPage() {
           )}
         </div>
       </Dialog>
+
+      {/* ACME issuer role confirmation — enabling hands the node the ability
+          to open orders (and DNS credentials with DNS-01). */}
+      <ConfirmDialog
+        open={pendingIssuer !== null}
+        onClose={() => setPendingIssuer(null)}
+        onConfirm={() => {
+          if (!detail || pendingIssuer === null) return
+          setAcmeIssuer.mutate({ id: detail.id, value: pendingIssuer })
+          setPendingIssuer(null)
+        }}
+        tone="primary"
+        title={t('pages.agents.acmeIssuerConfirmTitle')}
+        description={t('pages.agents.acmeIssuerConfirmBody')}
+        confirmLabel={t('common.confirm')}
+        loading={setAcmeIssuer.isPending}
+      />
 
       {/* Command confirmation */}
       <ConfirmDialog
@@ -1250,6 +1659,65 @@ export function AgentsPage() {
                 {t('pages.agents.enrollIntro')}
               </p>
 
+              <div className="rounded-md border border-line bg-recessed/40 px-3 py-2.5 text-xs leading-relaxed">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-fg-subtle">
+                    {t('pages.agents.controlPlaneCertificate')}
+                  </span>
+                  <Badge
+                    tone={
+                      enrollResult.certificate_source === 'self_signed'
+                        ? 'warning'
+                        : enrollResult.certificate_source === 'uploaded'
+                          ? 'success'
+                          : 'neutral'
+                    }
+                  >
+                    {enrollResult.certificate_source === 'self_signed'
+                      ? t('pages.agents.certSelfSigned')
+                      : enrollResult.certificate_source === 'uploaded'
+                        ? t('pages.agents.certUploaded')
+                        : t('pages.agents.certUnknown')}
+                  </Badge>
+                  <span className="pw-mono break-all text-fg">{enrollResult.server_url}</span>
+                </div>
+                {enrollResult.certificate_sans.length > 0 && (
+                  <p className="mt-1.5 break-all text-fg-subtle">
+                    {t('pages.agents.certSans', {
+                      sans: enrollResult.certificate_sans.join(', '),
+                    })}
+                  </p>
+                )}
+                {enrollResult.server_tls_name && (
+                  <p className="mt-1 text-fg-subtle">
+                    {t('pages.agents.certTlsName', { name: enrollResult.server_tls_name })}
+                  </p>
+                )}
+                {enrollResult.server_ca_pem && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-fg-subtle">{t('pages.agents.certCaHint')}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<DownloadSimple weight="duotone" className="h-3.5 w-3.5" />}
+                      onClick={() =>
+                        enrollResult.server_ca_pem &&
+                        downloadPem('wafred-control-plane.crt', enrollResult.server_ca_pem)
+                      }
+                    >
+                      {t('pages.agents.downloadCa')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              {enrollResult.certificate_warning && (
+                <p className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-fg">
+                  <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
+                  <span>{enrollResult.certificate_warning}</span>
+                </p>
+              )}
+
               <CommandBlock
                 caption={t('pages.agents.installDeploy')}
                 command={enrollResult.install_command}
@@ -1271,6 +1739,14 @@ export function AgentsPage() {
                 placeholder={t('pages.agents.nodeNamePlaceholder')}
                 hint={t('pages.agents.nodeNameHint')}
                 onChange={(e) => setEnrollName(e.target.value)}
+              />
+              <Input
+                label={t('pages.agents.controlPlaneAddress')}
+                value={enrollServerUrl}
+                disabled={enroll.isPending}
+                placeholder="https://waf.example.com:9090"
+                hint={t('pages.agents.controlPlaneAddressHint')}
+                onChange={(e) => setEnrollServerUrl(e.target.value)}
               />
             </>
           )}

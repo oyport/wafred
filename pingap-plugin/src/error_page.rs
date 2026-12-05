@@ -942,6 +942,9 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
+                    upstream_pq_mode: String::new(),
+                    server_header: None,
                     sites: vec![proto::Site {
                         host_bindings: vec![],
                         id: "site-1".to_string(),
@@ -973,6 +976,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,
@@ -1015,6 +1019,9 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
+                    upstream_pq_mode: String::new(),
+                    server_header: None,
                     sites: vec![proto::Site {
                         host_bindings: vec![],
                         id: "site-1".to_string(),
@@ -1041,6 +1048,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,

@@ -141,9 +141,65 @@ pub fn normalize_dns_provider(value: &str) -> Option<&'static str> {
         "cf" | "cloudflare" => Some("cf"),
         "tencent" | "dnspod" => Some("tencent"),
         "huawei" => Some("huawei"),
+        "he" | "hurricane" | "hurricane-electric" => Some("he"),
         "route53" => Some("route53"),
         "rainbow" | "rainbowdns" | "dnsmgr" => Some("rainbow"),
         _ => None,
+    }
+}
+
+pub const HE_SERVICE_URL: &str = "https://dns.he.net";
+
+/// Parses the credentials carried in a Hurricane Electric service URL.
+pub fn parse_he_service_url(value: &str) -> Result<(String, String)> {
+    let invalid = || {
+        Error::Invalid {
+        message: "Hurricane Electric DNS requires username and password at https://dns.he.net".into(),
+    }
+    };
+    let url = url::Url::parse(value).map_err(|_| invalid())?;
+    if url.origin().ascii_serialization() != HE_SERVICE_URL
+        || url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let mut username = None;
+    let mut password = None;
+    for (key, value) in url.query_pairs() {
+        let slot = match key.as_ref() {
+            "username" => &mut username,
+            "password" => &mut password,
+            _ => return Err(invalid()),
+        };
+        if slot.is_some() || value.trim().is_empty() {
+            return Err(invalid());
+        }
+        *slot = Some(value.into_owned());
+    }
+    username.zip(password).ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod he_service_url_tests {
+    use super::parse_he_service_url;
+
+    #[test]
+    fn rejects_invalid_he_service_urls_without_echoing_credentials() {
+        for url in [
+            "https://dns.he.net?username=user&password=mock-secret&extra=1",
+            "https://other.example?username=user&password=mock-secret",
+            "https://user:mock-secret@dns.he.net?username=user&password=other",
+            "https://dns.he.net?username=user&password=mock-secret#fragment",
+            "https://dns.he.net?username=user&password=mock-secret&password=other",
+            "https://dns.he.net?username=&password=mock-secret",
+            "https://dns.he.net?username=user&password=",
+        ] {
+            let error = parse_he_service_url(url).expect_err("invalid HE URL");
+            assert!(!error.to_string().contains("mock-secret"));
+        }
     }
 }
 
@@ -330,7 +386,7 @@ impl Validate for CertificateConf {
         {
             return Err(Error::Invalid {
                 message: format!(
-                    "Invalid dns_provider({dns_provider}), expect one of: ali, cf, tencent, huawei, rainbow, manual"
+                    "Invalid dns_provider({dns_provider}), expect one of: ali, cf, tencent, huawei, route53, he, rainbow, manual"
                 ),
             });
         }
@@ -346,6 +402,18 @@ impl Validate for CertificateConf {
                 .filter(|url| !url.is_empty())
         {
             parse_route53_service_url(url)?;
+        }
+
+        if self
+            .dns_provider
+            .as_deref()
+            .and_then(normalize_dns_provider)
+            == Some("he")
+        {
+            let url = self.dns_service_url.as_deref().unwrap_or_default();
+            if !url.starts_with("$ENV:") {
+                parse_he_service_url(url)?;
+            }
         }
 
         Ok(())
@@ -389,6 +457,11 @@ pub struct UpstreamConf {
 
     /// Whether to verify upstream TLS certificates
     pub verify_cert: Option<bool>,
+
+    /// TLS 1.3 key-exchange groups advertised to the origin, in preference
+    /// order (e.g. `X25519MLKEM768:X25519:P-256`). Unset keeps the backend
+    /// default.
+    pub curves: Option<String>,
 
     /// Health check URL to verify upstream server status
     pub health_check: Option<String>,
@@ -970,6 +1043,13 @@ pub struct LocationConf {
     /// Whether to enable reverse proxy headers
     pub enable_reverse_proxy_headers: Option<bool>,
 
+    /// How the standard reverse-proxy headers are forwarded to the upstream.
+    ///
+    /// `None` keeps the legacy behaviour: `enable_reverse_proxy_headers`
+    /// decides (true = append, false = pass the client's headers through
+    /// untouched). A value here wins over that flag.
+    pub forwarded_headers: Option<pingap_core::ForwardedHeadersMode>,
+
     /// Maximum number of retries for failed connections
     pub max_retries: Option<u8>,
 
@@ -1237,11 +1317,25 @@ impl LocationConf {
     }
 }
 
+/// Value advertised in the HTTP Server response header.
+/// A string replaces the header; false suppresses it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ServerHeader {
+    Value(String),
+    Disabled(bool),
+}
+
 /// Configuration for a server instance that handles incoming HTTP/HTTPS requests
 #[derive(Debug, Default, Deserialize, Clone, Serialize)]
 pub struct ServerConf {
     /// Address to listen on in format "host:port" or multiple addresses separated by commas
     pub addr: String,
+
+    /// HTTP Server response header. A string sets its value; false hides it.
+    /// Unset preserves the default WAFred value.
+    #[serde(default)]
+    pub server_header: Option<ServerHeader>,
 
     /// Access log format string for request logging
     pub access_log: Option<String>,
@@ -1267,6 +1361,12 @@ pub struct ServerConf {
     /// Maximum TLS version to use (e.g. "tlsv1.3").
     /// Rejected at config validation under the rustls backend.
     pub tls_max_version: Option<String>,
+
+    /// Downstream post-quantum key-exchange policy: `prefer`, `require` or
+    /// `off`. Unset keeps the backend default (PQ-first on a capable build).
+    /// One listener serves every site, so the control plane aggregates the
+    /// sites' preferences into this value.
+    pub pq_mode: Option<String>,
 
     /// Whether to use global certificates instead of per-server certs
     pub global_certificates: Option<bool>,
@@ -1411,6 +1511,25 @@ impl ServerConf {
     /// 2. Check the locations are exists.
     /// 3. Parse access log layout success.
     fn validate_with_locations(&self, location_names: &[String]) -> Result<()> {
+        match &self.server_header {
+            Some(ServerHeader::Disabled(true)) => {
+                return Err(Error::Invalid {
+                    message: "server_header only accepts false when disabling the header".to_string(),
+                });
+            },
+            Some(ServerHeader::Value(value))
+                if value.bytes().any(|byte| {
+                    (byte < 0x20 && byte != b'\t') || byte == 0x7f
+                }) =>
+            {
+                return Err(Error::Invalid {
+                    message:
+                        "server_header contains an invalid HTTP header value"
+                            .to_string(),
+                });
+            },
+            _ => {},
+        }
         let mut v6_addrs = 0usize;
         let mut total = 0usize;
         // Every entry must parse, including an empty one: an empty `addr` is a
@@ -2321,7 +2440,8 @@ impl PingapConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        BasicConf, LocationConf, PluginCategory, ServerConf, UpstreamConf,
+        BasicConf, LocationConf, PluginCategory, ServerConf, ServerHeader,
+        UpstreamConf,
     };
     use super::{CATEGORY_BASIC, CATEGORY_UPSTREAM, convert_pingap_config};
     use super::{
@@ -2335,6 +2455,29 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use std::str::FromStr;
     use std::time::Duration;
+
+    #[test]
+    fn server_header_accepts_a_value_and_false_only() {
+        let mut conf = ServerConf {
+            addr: "127.0.0.1:8080".to_string(),
+            ..Default::default()
+        };
+        // Unset keeps the default identity stamp.
+        assert!(conf.validate().is_ok());
+        // A plain value is accepted.
+        conf.server_header = Some(ServerHeader::Value("edge-1".to_string()));
+        assert!(conf.validate().is_ok());
+        // `false` hides the header; `true` is meaningless and rejected.
+        conf.server_header = Some(ServerHeader::Disabled(false));
+        assert!(conf.validate().is_ok());
+        conf.server_header = Some(ServerHeader::Disabled(true));
+        assert!(conf.validate().is_err());
+        // Control characters would be a response-splitting vector.
+        for bad in ["a\r\nb", "a\0b", "a\u{7f}b"] {
+            conf.server_header = Some(ServerHeader::Value(bad.to_string()));
+            assert!(conf.validate().is_err(), "must reject {bad:?}");
+        }
+    }
 
     #[test]
     fn test_plugin_step() {

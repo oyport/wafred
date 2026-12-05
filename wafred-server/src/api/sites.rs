@@ -21,8 +21,8 @@ use crate::api::capabilities;
 use crate::api::common::{
     ensure_acme_wildcard_supported, ensure_domains_available, load_site_read,
     load_site_write, map_domain_conflict, non_empty, normalise_domain,
-    normalise_domain_list, parse_uuid, require_write, AppJson, Page,
-    Pagination,
+    normalise_domain_list, normalise_tags, parse_uuid, require_write, AppJson,
+    Page, Pagination,
 };
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
@@ -35,14 +35,15 @@ use crate::grpc::notify_config_changed;
 use crate::models::{
     acme_challenge, agent, bot_protection, cache_rules, certificate_links,
     challenge_settings, geo_rules, ip_access_rules, ip_group_sites, ip_groups,
-    mtls, path_exceptions, rate_limit_rules, rewrite_rules, route_match_type,
-    rule, rule_groups, site, site_ai_bot_policies, site_ai_crawl_settings,
-    site_basic_auth, site_certificates, site_host_bindings, site_oidc,
-    site_routes, site_ssl, site_status, site_upstream_pools, site_upstreams,
-    tls_version, trusted_header, visitor_site_grant, waf_settings,
-    ResponseReplaceConfig, ResponseReplaceRule,
+    mtls, path_exceptions, pq_mode, rate_limit_rules, rewrite_rules,
+    route_match_type, rule, rule_groups, site, site_ai_bot_policies,
+    site_ai_crawl_settings, site_basic_auth, site_certificates,
+    site_host_bindings, site_oidc, site_routes, site_ssl, site_status,
+    site_upstream_pools, site_upstreams, tls_version, trusted_header,
+    upstream_pq_mode, visitor_site_grant, waf_settings, ResponseReplaceConfig,
+    ResponseReplaceRule,
 };
-use crate::site_cert::{self, CertAction, StoredCert};
+use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
 /// Specific machine-readable code for a hostname another site already serves.
 ///
@@ -50,6 +51,45 @@ use crate::site_cert::{self, CertAction, StoredCert};
 /// human-readable message are unchanged. Only the hostname-conflict paths carry
 /// it — every other validation failure keeps the default `bad_request` code.
 const DOMAIN_CONFLICT_CODE: &str = "site.domain_conflict";
+
+/// Outbound client-identity header modes a site may select.
+const FORWARDED_HEADERS_MODES: [&str; 3] = ["append", "replace", "off"];
+
+fn normalise_forwarded_headers(value: &str) -> Result<String, ApiError> {
+    let value = value.trim().to_ascii_lowercase();
+    if FORWARDED_HEADERS_MODES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "invalid forwarded_headers '{value}' (supported: {})",
+            FORWARDED_HEADERS_MODES.join(", ")
+        )))
+    }
+}
+
+fn normalise_pq_mode(value: &str) -> Result<String, ApiError> {
+    let value = value.trim().to_ascii_lowercase();
+    if pq_mode::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "pq_mode '{value}' is invalid; expected {}",
+            pq_mode::ALL.join(", ")
+        )))
+    }
+}
+
+fn normalise_upstream_pq_mode(value: &str) -> Result<String, ApiError> {
+    let value = value.trim().to_ascii_lowercase();
+    if upstream_pq_mode::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "pq_mode '{value}' is invalid; expected {}",
+            upstream_pq_mode::ALL.join(", ")
+        )))
+    }
+}
 
 const DEFAULT_CUSTOM_PORT_START: u16 = 7000;
 const DEFAULT_CUSTOM_PORT_END: u16 = 7777;
@@ -142,6 +182,104 @@ fn map_site_domain_conflict(err: DbErr) -> ApiError {
 /// a mirror, and `route_rewrite_fields_are_validated` keeps them honest.
 const MAX_ROUTE_REWRITE_PATH_LEN: usize = 2048;
 
+/// The TLS state of a site, as the dashboard list shows it.
+///
+/// The list used to carry no TLS information at all, so a site that was still
+/// serving the generated self-signed leaf looked exactly like one with a
+/// trusted certificate until the operator opened it and the browser warned.
+/// This is the smallest set that answers "will a browser trust this site, and
+/// if not, why".
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteTlsSummary {
+    /// Whether the site serves HTTPS at all.
+    pub https_enabled: bool,
+    /// Whether the edge presents the control-plane-generated leaf — in
+    /// self-signed mode, or while an ACME order / selected certificate cannot
+    /// serve yet (issue #132).
+    pub serving_self_signed: bool,
+    /// Status of the selected `site_certificates` row (`active`, `pending`,
+    /// `failed`, `expired`); `None` for the generated leaf or an inline
+    /// upload, where `expires_at` is the only state there is.
+    pub certificate_status: Option<String>,
+    /// When the certificate the site serves stops being valid.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl SiteTlsSummary {
+    /// Builds the summary from the posture row and, when the site selects one,
+    /// the certificate row that actually serves.
+    fn from_rows(
+        row: &site_ssl::Model,
+        selected: Option<&site_certificates::Model>,
+    ) -> Self {
+        let serving_self_signed = row.self_signed
+            || (row
+                .cert_pem
+                .as_ref()
+                .is_some_and(|pem| !pem.trim().is_empty())
+                && site_cert::is_generated(row.issuer.as_deref()));
+        Self {
+            https_enabled: row.https_enabled,
+            serving_self_signed,
+            certificate_status: selected.map(|cert| cert.status.clone()),
+            expires_at: selected
+                .and_then(|cert| cert.expires_at)
+                .or(row.expires_at),
+        }
+    }
+}
+
+/// Loads the TLS summary of every site in one batch, for list responses.
+///
+/// Two `is_in` queries regardless of page size: the `site_ssl` rows and the
+/// certificates they select. Per-row lookups here would turn a 200-site page
+/// into 400 round trips.
+pub(crate) async fn load_tls_summaries<C: ConnectionTrait>(
+    db: &C,
+    site_ids: &[Uuid],
+) -> Result<HashMap<Uuid, SiteTlsSummary>, DbErr> {
+    if site_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = site_ssl::Entity::find()
+        .filter(site_ssl::Column::SiteId.is_in(site_ids.to_vec()))
+        .all(db)
+        .await?;
+    let cert_ids: Vec<Uuid> =
+        rows.iter().filter_map(|row| row.certificate_id).collect();
+    let certs = if cert_ids.is_empty() {
+        Vec::new()
+    } else {
+        site_certificates::Entity::find()
+            .filter(site_certificates::Column::Id.is_in(cert_ids))
+            .all(db)
+            .await?
+    };
+    let cert_by_id: HashMap<Uuid, &site_certificates::Model> =
+        certs.iter().map(|cert| (cert.id, cert)).collect();
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let selected = row
+                .certificate_id
+                .and_then(|id| cert_by_id.get(&id).copied());
+            (row.site_id, SiteTlsSummary::from_rows(row, selected))
+        })
+        .collect())
+}
+
+/// One site response with its TLS summary attached, for the create/clone
+/// replies the console uses to prompt for a certificate right away.
+async fn site_response_with_tls<C: ConnectionTrait>(
+    db: &C,
+    model: site::Model,
+) -> Result<SiteResponse, DbErr> {
+    let id = model.id;
+    let mut response = SiteResponse::from(model);
+    response.tls = load_tls_summaries(db, &[id]).await?.remove(&id);
+    Ok(response)
+}
+
 /// Public representation of a site.
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteResponse {
@@ -150,8 +288,15 @@ pub struct SiteResponse {
     pub domain: String,
     /// Extra hostnames served by the same site configuration.
     pub alternate_domains: Vec<String>,
+    /// Clusters (agent tags) this site is delivered to; empty means the
+    /// agent's own site scope decides.
+    pub target_tags: Vec<String>,
     pub status: String,
     pub plan: String,
+    /// TLS state as the edge presents it, for the list badge and the
+    /// post-creation prompt. `None` on responses that do not load it (the
+    /// single-site detail carries the full `ssl` object instead).
+    pub tls: Option<SiteTlsSummary>,
     /// Disk budget, in MiB, the agents may use for this site's cache.
     pub cache_quota_mb: i32,
     /// Site-level single-file cache cap in MiB; `None` follows the global
@@ -173,6 +318,9 @@ pub struct SiteResponse {
     /// IP groups whose ranges are merged into `trusted_proxy_ranges` when
     /// the agent configuration is built.
     pub trusted_proxy_group_ids: Vec<Uuid>,
+    /// How client-identity headers are forwarded to the origin (`append`,
+    /// `replace` or `off`).
+    pub forwarded_headers: String,
     /// Site-wide default for verifying an HTTPS origin's certificate;
     /// `None` means every pool without its own pin follows the
     /// deployment-wide `origin_settings.verify_cert`.
@@ -206,8 +354,10 @@ impl From<site::Model> for SiteResponse {
             name: model.name,
             domain: model.domain,
             alternate_domains: model.alternate_domains,
+            target_tags: model.target_tags,
             status: model.status,
             plan: model.plan,
+            tls: None,
             cache_quota_mb: model.cache_quota_mb,
             cache_max_file_size_mb: model.cache_max_file_size_mb,
             cache_type_limits_mb: model
@@ -218,6 +368,7 @@ impl From<site::Model> for SiteResponse {
             trust_last_hop: model.trust_last_hop,
             trusted_proxy_ranges: model.trusted_proxy_ranges,
             trusted_proxy_group_ids: model.trusted_proxy_group_ids,
+            forwarded_headers: model.forwarded_headers,
             origin_verify_cert: model.origin_verify_cert,
             downstream_timeout_secs:
                 crate::defaults::normalize_site_downstream_timeout_secs(
@@ -249,6 +400,7 @@ struct SiteListRow {
     name: String,
     domain: String,
     alternate_domains: Vec<String>,
+    target_tags: Vec<String>,
     status: String,
     plan: String,
     cache_quota_mb: i32,
@@ -259,6 +411,7 @@ struct SiteListRow {
     trust_last_hop: bool,
     trusted_proxy_ranges: Vec<String>,
     trusted_proxy_group_ids: Vec<Uuid>,
+    forwarded_headers: String,
     origin_verify_cert: Option<bool>,
     downstream_timeout_secs: i32,
     response_replace: Option<serde_json::Value>,
@@ -276,8 +429,10 @@ impl From<SiteListRow> for SiteResponse {
             name: row.name,
             domain: row.domain,
             alternate_domains: row.alternate_domains,
+            target_tags: row.target_tags,
             status: row.status,
             plan: row.plan,
+            tls: None,
             cache_quota_mb: row.cache_quota_mb,
             cache_max_file_size_mb: row.cache_max_file_size_mb,
             cache_type_limits_mb: row
@@ -288,6 +443,7 @@ impl From<SiteListRow> for SiteResponse {
             trust_last_hop: row.trust_last_hop,
             trusted_proxy_ranges: row.trusted_proxy_ranges,
             trusted_proxy_group_ids: row.trusted_proxy_group_ids,
+            forwarded_headers: row.forwarded_headers,
             origin_verify_cert: row.origin_verify_cert,
             downstream_timeout_secs:
                 crate::defaults::normalize_site_downstream_timeout_secs(
@@ -339,7 +495,44 @@ pub struct SslResponse {
     pub https_enabled: bool,
     pub min_tls_version: String,
     pub max_tls_version: Option<String>,
+    /// Downstream post-quantum policy: `prefer`, `require` or `off`.
+    pub pq_mode: String,
+    /// Whether the control plane's TLS backend can negotiate the hybrid PQ
+    /// group (`X25519MLKEM768`).
+    pub pq_available: bool,
+    /// The TLS backend the control plane was built with: `openssl`/`rustls`.
+    pub tls_backend: String,
+    /// The OpenSSL runtime version, when the backend is OpenSSL.
+    pub openssl_version: Option<String>,
+    /// Key type of the certificate the edge presents (`ECDSA`, `RSA`, ...).
+    pub cert_key_type: Option<String>,
+    /// Signature algorithm of the certificate the edge presents.
+    pub cert_signature_algorithm: Option<String>,
+    /// The TLS 1.3 group the listener negotiated, or the configured
+    /// preference when no handshake sample has arrived.
+    pub downstream_kx_group: String,
+    /// `negotiated` when the value came from an agent handshake sample,
+    /// `configured` otherwise.
+    pub downstream_kx_source: String,
+    /// The negotiated TLS version from the latest sample, when any.
+    pub negotiated_tls_version: Option<String>,
+    /// `hybrid`, `classical` or `unavailable`.
+    pub downstream_pq: String,
+    /// Whether the latest origin probe of every pool negotiated PQ; `None`
+    /// when no probe has run yet.
+    pub upstream_pq: Option<bool>,
     pub self_signed: bool,
+    /// Whether the certificate the edge presents for this site is the
+    /// control-plane-generated leaf, so every browser warns.
+    ///
+    /// `self_signed` alone is not enough: a site that switched to ACME (or
+    /// selected a certificate row) keeps serving the generated leaf as the
+    /// fallback until the order completes — issue #132 — and during that
+    /// window the browser still sees an untrusted certificate. The console
+    /// keys its "browsers will warn" banner on this flag instead of on the
+    /// mode, so the warning disappears exactly when a trusted certificate
+    /// starts serving.
+    pub serving_self_signed: bool,
     pub certificate_id: Option<Uuid>,
     pub mtls_enabled: bool,
     pub has_mtls_client_ca: bool,
@@ -357,8 +550,68 @@ pub struct SslResponse {
     pub created_at: DateTime<Utc>,
 }
 
+/// Key type and signature algorithm of a PEM certificate.
+fn cert_key_info(pem: &str) -> Option<(String, String)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
+    let key_oid = cert.public_key().algorithm.algorithm.to_id_string();
+    let key = match key_oid.as_str() {
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.2.840.10045.2.1" => "ECDSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        other => other,
+    };
+    let signature_oid = cert.signature_algorithm.algorithm.to_id_string();
+    let signature = match signature_oid.as_str() {
+        "1.2.840.113549.1.1.11" => "RSA-SHA256",
+        "1.2.840.113549.1.1.12" => "RSA-SHA384",
+        "1.2.840.113549.1.1.13" => "RSA-SHA512",
+        "1.2.840.10045.4.3.2" => "ECDSA-SHA256",
+        "1.2.840.10045.4.3.3" => "ECDSA-SHA384",
+        "1.2.840.10045.4.3.4" => "ECDSA-SHA512",
+        "1.3.101.112" => "Ed25519",
+        other => other,
+    };
+    Some((key.to_string(), signature.to_string()))
+}
+
+/// The TLS 1.3 group the listener is configured to prefer.
+fn configured_kx_group(pq_mode: &str, available: bool) -> String {
+    if available && pq_mode != "off" {
+        "X25519MLKEM768".to_string()
+    } else {
+        "X25519 / P-256".to_string()
+    }
+}
+
+/// `hybrid` when PQ is configured and available, `classical` when it is
+/// switched off, `unavailable` when `require` cannot be honoured.
+fn downstream_pq_label(pq_mode: &str, available: bool) -> String {
+    match pq_mode {
+        "off" => "classical".to_string(),
+        "require" if !available => "unavailable".to_string(),
+        _ if available => "hybrid".to_string(),
+        _ => "classical".to_string(),
+    }
+}
+
 impl From<site_ssl::Model> for SslResponse {
     fn from(model: site_ssl::Model) -> Self {
+        // Prefer the serving agent's facts (reported on the heartbeat); the
+        // control plane's build is only a fallback.
+        let pq_available = model
+            .last_pq_available
+            .unwrap_or_else(|| crate::tls_posture::get().pq_available);
+        // The generated leaf can be what serves even after the site left
+        // self-signed mode: `site_cert::resolve` keeps it as the fallback
+        // while an ACME order or a selected row cannot serve yet.
+        let serving_self_signed = model.self_signed
+            || (model
+                .cert_pem
+                .as_ref()
+                .is_some_and(|pem| !pem.trim().is_empty())
+                && site_cert::is_generated(model.issuer.as_deref()));
         Self {
             id: model.id,
             site_id: model.site_id,
@@ -381,7 +634,40 @@ impl From<site_ssl::Model> for SslResponse {
             https_enabled: model.https_enabled,
             min_tls_version: model.min_tls_version,
             max_tls_version: model.max_tls_version,
+            pq_mode: model.pq_mode.clone(),
+            pq_available,
+            tls_backend: model
+                .last_tls_backend
+                .clone()
+                .unwrap_or_else(|| crate::tls_posture::get().backend.clone()),
+            openssl_version: crate::tls_posture::get().openssl_version.clone(),
+            cert_key_type: model
+                .cert_pem
+                .as_deref()
+                .and_then(cert_key_info)
+                .map(|(key, _)| key),
+            cert_signature_algorithm: model
+                .cert_pem
+                .as_deref()
+                .and_then(cert_key_info)
+                .map(|(_, signature)| signature),
+            downstream_kx_group: model.last_kx_group.clone().unwrap_or_else(
+                || configured_kx_group(&model.pq_mode, pq_available),
+            ),
+            downstream_kx_source: if model.last_kx_group.is_some() {
+                "negotiated".to_string()
+            } else {
+                "configured".to_string()
+            },
+            negotiated_tls_version: model.last_tls_version.clone(),
+            downstream_pq: match model.last_pq {
+                Some(true) => "hybrid".to_string(),
+                Some(false) => "classical".to_string(),
+                None => downstream_pq_label(&model.pq_mode, pq_available),
+            },
+            upstream_pq: None,
             self_signed: model.self_signed,
+            serving_self_signed,
             certificate_id: model.certificate_id,
             mtls_enabled: model.mtls_enabled,
             has_mtls_client_ca: model
@@ -416,6 +702,14 @@ pub struct CreateSiteRequest {
     /// Extra hostnames (wildcards allowed) the site also answers on.
     #[serde(default)]
     pub alternate_domains: Option<Vec<String>>,
+    /// Agent-tag clusters this site is delivered to. Empty keeps the legacy
+    /// behaviour (the agent's site scope decides).
+    #[serde(default)]
+    pub target_tags: Option<Vec<String>>,
+    /// How client-identity headers are forwarded to the origin. Omitted =
+    /// `append` (the safe default: trusted chain + peer).
+    #[serde(default)]
+    pub forwarded_headers: Option<String>,
     /// Origin the site proxies to — a CDN/WAF hostname or the application
     /// itself. Required: a site without an origin cannot serve traffic.
     pub upstream_address: String,
@@ -440,6 +734,13 @@ pub struct UpdateSiteRequest {
     /// Replaces the whole list; an empty array clears it.
     #[serde(default)]
     pub alternate_domains: Option<Vec<String>>,
+    /// Replaces the whole tag list; an empty array restores the legacy
+    /// per-agent site scope.
+    #[serde(default)]
+    pub target_tags: Option<Vec<String>>,
+    /// Replaces the forwarding mode (`append`, `replace` or `off`).
+    #[serde(default)]
+    pub forwarded_headers: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -585,6 +886,10 @@ pub struct CreatePoolRequest {
     /// them direct (the edge dials the address itself).
     #[serde(default)]
     pub tunnel_id: Option<String>,
+    /// Upstream post-quantum policy: `inherit` (default), `prefer`,
+    /// `require` or `off`.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
 }
 
 fn default_lb_algorithm() -> String {
@@ -678,6 +983,10 @@ pub struct UpdatePoolRequest {
     /// alone, an empty string clears it (direct origins), a UUID binds it.
     #[serde(default)]
     pub tunnel_id: Option<String>,
+    /// Replaces the upstream PQ policy (`inherit`, `prefer`, `require`,
+    /// `off`); absent leaves it alone.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
 }
 
 /// A pool plus its origin nodes, as `list_pools` returns them.
@@ -900,6 +1209,9 @@ pub struct TlsPostureRequest {
     pub min_tls_version: Option<String>,
     #[serde(default)]
     pub max_tls_version: Option<String>,
+    /// Post-quantum key-exchange policy: `prefer`, `require` or `off`.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
     #[serde(default)]
     pub self_signed: Option<bool>,
     #[serde(default)]
@@ -944,6 +1256,7 @@ pub(crate) struct TlsPosture {
     pub https_enabled: bool,
     pub min_tls_version: String,
     pub max_tls_version: Option<String>,
+    pub pq_mode: String,
     pub self_signed: bool,
     pub certificate_id: Option<Uuid>,
     pub mtls_enabled: bool,
@@ -966,6 +1279,7 @@ impl TlsPosture {
             https_enabled: false,
             min_tls_version: tls_version::TLS_12.to_string(),
             max_tls_version: None,
+            pq_mode: pq_mode::PREFER.to_string(),
             self_signed: false,
             certificate_id: None,
             mtls_enabled: false,
@@ -987,6 +1301,7 @@ impl TlsPosture {
             https_enabled: model.https_enabled,
             min_tls_version: model.min_tls_version.clone(),
             max_tls_version: model.max_tls_version.clone(),
+            pq_mode: model.pq_mode.clone(),
             self_signed: model.self_signed,
             certificate_id: model.certificate_id,
             mtls_enabled: model.mtls_enabled,
@@ -1050,6 +1365,9 @@ impl TlsPosture {
         }
         if let Some(raw) = non_empty(&req.max_tls_version) {
             next.max_tls_version = Some(normalise_tls_version(&raw)?);
+        }
+        if let Some(raw) = non_empty(&req.pq_mode) {
+            next.pq_mode = normalise_pq_mode(&raw)?;
         }
         if let Some(raw) = non_empty(&req.mtls_client_ca) {
             // The bundle is the only trust anchor an agent has: a string that
@@ -1124,17 +1442,27 @@ impl TlsPosture {
         Ok(next)
     }
 
-    pub(crate) fn apply_to(&self, active: &mut site_ssl::ActiveModel) {
+    pub(crate) fn apply_to(
+        &self,
+        active: &mut site_ssl::ActiveModel,
+        replacement: Replacement,
+    ) {
         active.https_enabled = Set(self.https_enabled);
         active.min_tls_version = Set(self.min_tls_version.clone());
         active.max_tls_version = Set(self.max_tls_version.clone());
+        active.pq_mode = Set(self.pq_mode.clone());
         active.self_signed = Set(self.self_signed);
         active.certificate_id = Set(self.certificate_id);
-        if self.certificate_id.is_some() {
+        if self.certificate_id.is_some() && replacement == Replacement::Ready {
             // Legacy certificates live in `site_ssl.cert_pem/key_pem`; the
             // data plane used to prefer that copy over the selected row, which
             // made "switch certificate" look like it did nothing. Clear the
-            // shadow copy when a managed certificate is selected.
+            // shadow copy once the selected row can actually serve.
+            //
+            // Not while it is still pending (issue #132): the inline copy is
+            // then the site's only certificate, and dropping it makes every
+            // handshake for the site fail until the order completes — or
+            // forever, when no agent is allowed to run the order.
             active.cert_pem = Set(None);
             active.key_pem = Set(None);
         }
@@ -1161,6 +1489,36 @@ pub(crate) struct CertSource<'a> {
     pub uploaded: bool,
     /// The ACME address the request sets. `Some("")` clears it.
     pub acme_email: Option<&'a str>,
+}
+
+/// Whether a certificate row carries a complete PEM pair.
+fn has_pem_pair(cert: &site_certificates::Model) -> bool {
+    cert.cert_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty())
+        && cert
+            .key_pem
+            .as_deref()
+            .is_some_and(|pem| !pem.trim().is_empty())
+}
+
+/// Whether the certificate source this write points at can already serve.
+///
+/// The distinction decides whether the generated leaf may be released (see
+/// [`Replacement`]): a pending ACME order or a selected row whose PEM has not
+/// arrived yet must keep the leaf, or the site is left with no certificate at
+/// all and every handshake for it fails (issue #132).
+fn replacement_material(
+    uploaded: bool,
+    selected: Option<&site_certificates::Model>,
+) -> Replacement {
+    if uploaded {
+        return Replacement::Ready;
+    }
+    match selected {
+        Some(cert) if has_pem_pair(cert) => Replacement::Ready,
+        _ => Replacement::Pending,
+    }
 }
 
 /// Writes the certificate columns a posture write resolved to.
@@ -1288,11 +1646,28 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     let mut next = current.merged(req)?;
     next.tls_policy_inherit_global = target_inherit;
 
-    // A concrete certificate source outranks the generated leaf: an upload, a
-    // selected row (`merged` already cleared the switch for one) or an ACME
-    // order all mean "stop serving the self-signed certificate". The data
-    // plane prefers an inline PEM over an ACME order, so leaving the generated
-    // material in place would silently disable issuance.
+    // Whether the certificate the posture will point at after this write can
+    // already serve a handshake. `next.certificate_id` (not the request's) is
+    // what matters: a partial update that does not touch the selection still
+    // has to be judged against the row it keeps.
+    let selected = match next.certificate_id {
+        Some(cert_id) => {
+            site_certificates::Entity::find_by_id(cert_id)
+                .one(db)
+                .await?
+        },
+        None => None,
+    };
+    let replacement = replacement_material(source.uploaded, selected.as_ref());
+
+    // A concrete certificate source outranks the generated leaf once it can
+    // serve: an upload, a selected row (`merged` already cleared the switch for
+    // one) or an ACME order all mean "leave self-signed mode". The data plane
+    // prefers an inline PEM over an ACME order, so leaving the generated
+    // material in place after the replacement arrives would silently disable
+    // issuance — `resolve` releases it on `Replacement::Ready` for that reason.
+    // While the replacement is still pending the leaf is kept as the fallback
+    // (issue #132).
     let acme_email = match source.acme_email {
         // An explicit value wins, including `""` (clearing the address).
         Some(raw) => {
@@ -1322,6 +1697,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
         &site.domain,
         &site.alternate_domains,
         stored,
+        replacement,
         Utc::now(),
     )
     .map_err(|err| {
@@ -1351,7 +1727,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     match existing {
         Some(row) => {
             let mut active: site_ssl::ActiveModel = row.into();
-            next.apply_to(&mut active);
+            next.apply_to(&mut active, replacement);
             apply_cert_action(&mut active, &action);
             active.update(db).await?;
         },
@@ -1372,6 +1748,13 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
                 https_enabled: Set(false),
                 min_tls_version: Set(tls_version::TLS_12.to_string()),
                 max_tls_version: Set(None),
+                pq_mode: Set(pq_mode::PREFER.to_string()),
+                last_tls_version: Set(None),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_posture_at: Set(None),
+                last_tls_backend: Set(None),
+                last_pq_available: Set(None),
                 self_signed: Set(false),
                 certificate_id: Set(None),
                 mtls_enabled: Set(false),
@@ -1386,7 +1769,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
                 tls_policy_inherit_global: Set(false),
                 created_at: Set(Utc::now()),
             };
-            next.apply_to(&mut active);
+            next.apply_to(&mut active, replacement);
             apply_cert_action(&mut active, &action);
             active.insert(db).await?;
         },
@@ -2105,6 +2488,7 @@ async fn list(
             site::Column::Name,
             site::Column::Domain,
             site::Column::AlternateDomains,
+            site::Column::TargetTags,
             site::Column::Status,
             site::Column::Plan,
             site::Column::CacheQuotaMb,
@@ -2115,6 +2499,7 @@ async fn list(
             site::Column::TrustLastHop,
             site::Column::TrustedProxyRanges,
             site::Column::TrustedProxyGroupIds,
+            site::Column::ForwardedHeaders,
             site::Column::OriginVerifyCert,
             site::Column::DownstreamTimeoutSecs,
             site::Column::ResponseReplace,
@@ -2216,6 +2601,11 @@ pub(crate) async fn create_site_for_user(
     }
     let downstream_timeout_secs =
         validate_site_downstream_timeout_secs(payload.downstream_timeout_secs)?;
+    let target_tags = normalise_tags(&payload.target_tags.unwrap_or_default())?;
+    let forwarded_headers = match non_empty(&payload.forwarded_headers) {
+        Some(value) => normalise_forwarded_headers(&value)?,
+        None => "append".to_string(),
+    };
 
     let timestamp = Utc::now();
     let id = Uuid::new_v4();
@@ -2225,12 +2615,16 @@ pub(crate) async fn create_site_for_user(
         name: Set(name),
         domain: Set(domain.clone()),
         alternate_domains: Set(alternate_domains),
+        target_tags: Set(target_tags),
+        forwarded_headers: Set(forwarded_headers),
         status: Set(status),
         plan: Set(plan),
         cache_quota_mb: Set(crate::defaults::DEFAULT_CACHE_QUOTA_MB),
         cache_max_file_size_mb: Set(None),
         cache_type_limits_mb: Set(None),
         cache_type_policy: Set(None),
+        image_optimization: Set(None),
+        response_compression_enabled: Set(false),
         trust_proxy_headers: Set(false),
         trusted_header: Set(crate::models::trusted_header::DEFAULT.to_string()),
         trust_last_hop: Set(true),
@@ -2285,6 +2679,10 @@ pub(crate) async fn create_site_for_user(
         // which is what makes a domain origin reachable on a host without an
         // IPv6 route.
         address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
+        pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_probed_at: Set(None),
         is_default: Set(true),
         created_at: Set(timestamp),
     }
@@ -2343,6 +2741,13 @@ pub(crate) async fn create_site_for_user(
         // New sites serve both protocols; HTTP/2 is what makes them faster.
         http1_enabled: Set(true),
         http2_enabled: Set(true),
+        pq_mode: Set(pq_mode::PREFER.to_string()),
+        last_tls_version: Set(None),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_posture_at: Set(None),
+        last_tls_backend: Set(None),
+        last_pq_available: Set(None),
         tls_policy_inherit_global: Set(true),
         created_at: Set(timestamp),
     }
@@ -2706,6 +3111,10 @@ async fn clone_site(
                 health_check_healthy_threshold: Set(defaults.healthy_threshold),
                 address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
                 tunnel_id: Set(None),
+                pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_probed_at: Set(None),
                 is_default: Set(true),
                 created_at: Set(timestamp),
             }
@@ -3005,7 +3414,11 @@ async fn clone_site(
     touch_site(&state, new_id).await?;
     notify_config_changed(&state, new_id, Some(&current.email)).await;
 
-    Ok((StatusCode::CREATED, Json(SiteResponse::from(model))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(site_response_with_tls(&state.db, model).await?),
+    )
+        .into_response())
 }
 
 /// `GET /api/v1/sites/{site_id}`
@@ -3073,6 +3486,12 @@ async fn update(
     let model = load_site_write(&state.db, id, &current).await?;
     let previous_domain = model.domain.clone();
     let previous_alternates = model.alternate_domains.clone();
+    let previous_target_tags = model.target_tags.clone();
+    let previous_serving = if payload.target_tags.is_some() {
+        Some(crate::grpc::agents_serving_site(&state.db, id).await?)
+    } else {
+        None
+    };
     let reconcile_hostnames = payload
         .domain
         .as_ref()
@@ -3137,6 +3556,15 @@ async fn update(
             ));
         }
         active.plan = Set(plan);
+    }
+    let mut target_tags_changed = false;
+    if let Some(tags) = payload.target_tags {
+        let tags = normalise_tags(&tags)?;
+        target_tags_changed = previous_target_tags != tags;
+        active.target_tags = Set(tags);
+    }
+    if let Some(raw) = non_empty(&payload.forwarded_headers) {
+        active.forwarded_headers = Set(normalise_forwarded_headers(&raw)?);
     }
     if let Some(value) = payload.trust_proxy_headers {
         active.trust_proxy_headers = Set(value);
@@ -3238,6 +3666,13 @@ async fn update(
     txn.commit().await?;
     tracing::info!(%id, "site updated");
     notify_config_changed(&state, id, Some(&current.email)).await;
+    if target_tags_changed {
+        if let Some(previous) = previous_serving {
+            // The regular push reaches new matching agents; the previous
+            // serving set also needs a retarget notice to drop stale config.
+            crate::grpc::notify_site_retargeted(&state, id, &previous).await;
+        }
+    }
     let (restart_commands_sent, restart_commands_queued) = if listeners_changed
     {
         restart_site_agents(
@@ -3605,6 +4040,10 @@ async fn create_pool(
     let tunnel_id =
         resolve_pool_tunnel(&state, &current, payload.tunnel_id.as_deref())
             .await?;
+    let pq_mode = match non_empty(&payload.pq_mode) {
+        Some(raw) => normalise_upstream_pq_mode(&raw)?,
+        None => upstream_pq_mode::INHERIT.to_string(),
+    };
 
     let mut health_check = PoolHealthCheck::default_values();
     health_check.enabled = payload.health_check_enabled.unwrap_or(false);
@@ -3644,6 +4083,10 @@ async fn create_pool(
         health_check_healthy_threshold: Set(health_check.healthy_threshold),
         address_family: Set(address_family),
         tunnel_id: Set(tunnel_id),
+        pq_mode: Set(pq_mode),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_probed_at: Set(None),
         is_default: Set(false),
         created_at: Set(Utc::now()),
     }
@@ -3743,6 +4186,9 @@ async fn update_pool(
     if let Some(raw) = payload.tunnel_id.as_deref() {
         active.tunnel_id =
             Set(resolve_pool_tunnel(&state, &current, Some(raw)).await?);
+    }
+    if let Some(raw) = non_empty(&payload.pq_mode) {
+        active.pq_mode = Set(normalise_upstream_pq_mode(&raw)?);
     }
 
     let updated = active.update(&state.db).await?;
@@ -4008,6 +4454,45 @@ async fn delete_route(
 }
 
 /// `GET /api/v1/sites/{site_id}/ssl`
+/// Fills the parts of the posture that need a second query: the selected
+/// certificate's key/signature and the origin pools' latest PQ probe.
+async fn enrich_ssl_response(
+    db: &sea_orm::DatabaseConnection,
+    site_id: Uuid,
+    response: &mut SslResponse,
+) -> Result<(), ApiError> {
+    if response.cert_key_type.is_none() {
+        if let Some(cert_id) = response.certificate_id {
+            if let Some(row) = site_certificates::Entity::find_by_id(cert_id)
+                .one(db)
+                .await?
+            {
+                if let Some(pem) = row.cert_pem.as_deref() {
+                    if let Some((key, signature)) = cert_key_info(pem) {
+                        response.cert_key_type = Some(key);
+                        response.cert_signature_algorithm = Some(signature);
+                    }
+                }
+            }
+        }
+    }
+
+    let pools = site_upstream_pools::Entity::find()
+        .filter(site_upstream_pools::Column::SiteId.eq(site_id))
+        .all(db)
+        .await?;
+    let mut probed = false;
+    let mut all_pq = true;
+    for pool in pools {
+        if let Some(pq) = pool.last_pq {
+            probed = true;
+            all_pq &= pq;
+        }
+    }
+    response.upstream_pq = probed.then_some(all_pq);
+    Ok(())
+}
+
 async fn show_ssl(
     State(state): State<AppState>,
     current: AuthUser,
@@ -4133,6 +4618,23 @@ async fn upsert_ssl(
         .one(&txn)
         .await?;
 
+    // This endpoint writes inline material directly, so a pair it just stored
+    // must survive `apply_to`; only a selected certificate that can already
+    // serve may release it.
+    let replacement = if uploaded_pair {
+        Replacement::Pending
+    } else {
+        match posture.certificate_id {
+            Some(cert_id) => {
+                let selected = site_certificates::Entity::find_by_id(cert_id)
+                    .one(&txn)
+                    .await?;
+                replacement_material(false, selected.as_ref())
+            },
+            None => Replacement::Pending,
+        }
+    };
+
     super::common::validate_acme_dns_provider(
         payload.acme_dns_provider.as_deref(),
         payload.acme_challenge_type.as_deref(),
@@ -4170,7 +4672,7 @@ async fn upsert_ssl(
             if let Some(config) = payload.acme_dns_config {
                 active.acme_dns_config = Set(Some(config));
             }
-            posture.apply_to(&mut active);
+            posture.apply_to(&mut active, replacement);
             let updated = active.update(&txn).await?;
             tracing::info!(site_id = %id, ssl = %row_id, "SSL configuration updated");
             updated
@@ -4195,6 +4697,13 @@ async fn upsert_ssl(
                 https_enabled: Set(false),
                 min_tls_version: Set(tls_version::TLS_12.to_string()),
                 max_tls_version: Set(None),
+                pq_mode: Set(pq_mode::PREFER.to_string()),
+                last_tls_version: Set(None),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_posture_at: Set(None),
+                last_tls_backend: Set(None),
+                last_pq_available: Set(None),
                 self_signed: Set(false),
                 certificate_id: Set(None),
                 mtls_enabled: Set(false),
@@ -4209,7 +4718,7 @@ async fn upsert_ssl(
                 tls_policy_inherit_global: Set(false),
                 created_at: Set(Utc::now()),
             };
-            posture.apply_to(&mut active);
+            posture.apply_to(&mut active, replacement);
             let inserted = active.insert(&txn).await?;
             tracing::info!(site_id = %id, ssl = %row_id, "SSL configuration created");
             inserted
@@ -5128,6 +5637,10 @@ mod tests {
         let payload = PoolWithMembers {
             pool: site_upstream_pools::Model {
                 tunnel_id: None,
+                pq_mode: "inherit".into(),
+                last_kx_group: None,
+                last_pq: None,
+                last_probed_at: None,
                 id: pool_id,
                 site_id: Uuid::nil(),
                 name: "origin".into(),
@@ -5432,6 +5945,13 @@ mod tests {
             https_enabled: true,
             min_tls_version: tls_version::TLS_12.to_string(),
             max_tls_version: None,
+            pq_mode: "prefer".to_string(),
+            last_tls_version: None,
+            last_kx_group: None,
+            last_pq: None,
+            last_posture_at: None,
+            last_tls_backend: None,
+            last_pq_available: None,
             self_signed: false,
             certificate_id: None,
             mtls_enabled: false,
@@ -5449,6 +5969,205 @@ mod tests {
         let response = SslResponse::from(model);
         assert!(response.http1_enabled);
         assert!(!response.http2_enabled);
+    }
+
+    /// The console's "browsers will warn" banner keys on what the edge really
+    /// presents, not on the TLS *mode*: a site that left self-signed mode for
+    /// an ACME order keeps serving the generated leaf as the fallback until
+    /// the order completes (issue #132), and the browser still rejects it.
+    #[test]
+    fn ssl_response_flags_the_generated_fallback() {
+        fn response(
+            self_signed: bool,
+            issuer: Option<&str>,
+            cert_pem: Option<&str>,
+        ) -> SslResponse {
+            SslResponse::from(site_ssl::Model {
+                id: Uuid::new_v4(),
+                site_id: Uuid::new_v4(),
+                cert_pem: cert_pem.map(str::to_string),
+                key_pem: cert_pem.map(str::to_string),
+                issuer: issuer.map(str::to_string),
+                domain: "example.com".to_string(),
+                expires_at: None,
+                auto_renew: true,
+                acme_email: None,
+                acme_challenge_type: None,
+                acme_dns_provider: None,
+                acme_dns_config: None,
+                https_enabled: true,
+                min_tls_version: tls_version::TLS_12.to_string(),
+                max_tls_version: None,
+                pq_mode: "prefer".to_string(),
+                last_tls_version: None,
+                last_kx_group: None,
+                last_pq: None,
+                last_posture_at: None,
+                last_tls_backend: None,
+                last_pq_available: None,
+                self_signed,
+                certificate_id: None,
+                mtls_enabled: false,
+                mtls_client_ca: None,
+                mtls_organization: None,
+                mtls_require_client_cert: false,
+                hsts_enabled: false,
+                hsts_max_age: 0,
+                always_use_https: false,
+                http1_enabled: true,
+                http2_enabled: true,
+                created_at: Utc::now(),
+            })
+        }
+
+        // Self-signed mode: the generated leaf is the only material.
+        assert!(
+            response(true, Some(site_cert::SELF_SIGNED_ISSUER), None)
+                .serving_self_signed
+        );
+        // ACME pending: the mode is off, the fallback leaf still serves.
+        assert!(
+            response(
+                false,
+                Some(site_cert::SELF_SIGNED_ISSUER),
+                Some("-----BEGIN CERTIFICATE-----")
+            )
+            .serving_self_signed
+        );
+        // A trusted certificate from the selected row is what serves now.
+        assert!(
+            !response(
+                false,
+                Some("C=US, O=Let's Encrypt, CN=R11"),
+                Some("-----BEGIN CERTIFICATE-----")
+            )
+            .serving_self_signed
+        );
+        // Material released on `Replacement::Ready`: the selected row serves.
+        assert!(
+            !response(false, Some(site_cert::SELF_SIGNED_ISSUER), None)
+                .serving_self_signed
+        );
+    }
+
+    /// The list badge must describe what the edge presents, not the TLS mode:
+    /// a pending ACME order keeps the generated leaf on the wire, so the site
+    /// still reads as self-signed until a trusted certificate takes over.
+    #[test]
+    fn site_tls_summary_reports_the_served_certificate() {
+        fn ssl_row(
+            self_signed: bool,
+            https_enabled: bool,
+            issuer: Option<&str>,
+            cert_pem: Option<&str>,
+            certificate_id: Option<Uuid>,
+        ) -> site_ssl::Model {
+            site_ssl::Model {
+                id: Uuid::new_v4(),
+                site_id: Uuid::new_v4(),
+                cert_pem: cert_pem.map(str::to_string),
+                key_pem: cert_pem.map(str::to_string),
+                issuer: issuer.map(str::to_string),
+                domain: "example.com".to_string(),
+                expires_at: Some(Utc::now() + chrono::Duration::days(30)),
+                auto_renew: true,
+                acme_email: None,
+                acme_challenge_type: None,
+                acme_dns_provider: None,
+                acme_dns_config: None,
+                https_enabled,
+                min_tls_version: tls_version::TLS_12.to_string(),
+                max_tls_version: None,
+                pq_mode: "prefer".to_string(),
+                last_tls_version: None,
+                last_kx_group: None,
+                last_pq: None,
+                last_posture_at: None,
+                last_tls_backend: None,
+                last_pq_available: None,
+                self_signed,
+                certificate_id,
+                mtls_enabled: false,
+                mtls_client_ca: None,
+                mtls_organization: None,
+                mtls_require_client_cert: false,
+                hsts_enabled: false,
+                hsts_max_age: 0,
+                always_use_https: false,
+                http1_enabled: true,
+                http2_enabled: true,
+                created_at: Utc::now(),
+            }
+        }
+
+        fn cert_row(status: &str) -> site_certificates::Model {
+            site_certificates::Model {
+                id: Uuid::new_v4(),
+                site_id: Some(Uuid::new_v4()),
+                domain: "example.com".to_string(),
+                cert_pem: None,
+                key_pem: None,
+                issuer: None,
+                not_before: None,
+                expires_at: Some(Utc::now() + chrono::Duration::days(90)),
+                auto_renew: true,
+                acme_email: Some("ops@example.com".to_string()),
+                acme_challenge_type: "http-01".to_string(),
+                acme_dns_provider: None,
+                acme_dns_config: None,
+                acme_issuer_agent_id: None,
+                status: status.to_string(),
+                failure_reason: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        }
+
+        // Self-signed mode.
+        let summary = SiteTlsSummary::from_rows(
+            &ssl_row(
+                true,
+                true,
+                Some(site_cert::SELF_SIGNED_ISSUER),
+                Some("PEM"),
+                None,
+            ),
+            None,
+        );
+        assert!(summary.https_enabled);
+        assert!(summary.serving_self_signed);
+        assert!(summary.certificate_status.is_none());
+
+        // ACME pending: the mode is off, the generated leaf still serves.
+        let cert = cert_row("pending");
+        let summary = SiteTlsSummary::from_rows(
+            &ssl_row(
+                false,
+                true,
+                Some(site_cert::SELF_SIGNED_ISSUER),
+                Some("PEM"),
+                Some(cert.id),
+            ),
+            Some(&cert),
+        );
+        assert!(summary.serving_self_signed);
+        assert_eq!(summary.certificate_status.as_deref(), Some("pending"));
+
+        // A trusted inline certificate serves.
+        let summary = SiteTlsSummary::from_rows(
+            &ssl_row(false, true, Some("Let's Encrypt"), Some("PEM"), None),
+            None,
+        );
+        assert!(!summary.serving_self_signed);
+        assert!(summary.certificate_status.is_none());
+        assert!(summary.expires_at.is_some());
+
+        // HTTPS off is its own state.
+        let summary = SiteTlsSummary::from_rows(
+            &ssl_row(false, false, None, None, None),
+            None,
+        );
+        assert!(!summary.https_enabled);
     }
 
     /// C4/L2-001: cloning must copy every WAF rule, one for one (N 条 → N
@@ -6512,6 +7231,55 @@ mod tests {
         );
     }
     #[test]
+    fn pq_posture_labels_follow_the_backend() {
+        // The test binary never runs the entry point that publishes the
+        // backend facts, so the static reports "unavailable"; the labels
+        // must still be well-defined for both branches.
+        let available = crate::tls_posture::get().pq_available;
+        assert_eq!(downstream_pq_label("off", available), "classical");
+        if available {
+            assert_eq!(downstream_pq_label("prefer", available), "hybrid");
+            assert_eq!(downstream_pq_label("require", available), "hybrid");
+            assert_eq!(
+                configured_kx_group("prefer", available),
+                "X25519MLKEM768"
+            );
+        } else {
+            assert_eq!(downstream_pq_label("prefer", available), "classical");
+            assert_eq!(
+                downstream_pq_label("require", available),
+                "unavailable"
+            );
+            assert_eq!(
+                configured_kx_group("prefer", available),
+                "X25519 / P-256"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_mode_is_validated() {
+        assert_eq!(normalise_pq_mode(" Prefer ").unwrap(), "prefer");
+        assert_eq!(normalise_pq_mode("require").unwrap(), "require");
+        assert_eq!(normalise_pq_mode("off").unwrap(), "off");
+        // `inherit` is an upstream-only value; the downstream listener
+        // cannot inherit anything.
+        assert!(normalise_pq_mode("inherit").is_err());
+
+        assert_eq!(normalise_upstream_pq_mode("inherit").unwrap(), "inherit");
+        assert_eq!(normalise_upstream_pq_mode("prefer").unwrap(), "prefer");
+        assert!(normalise_upstream_pq_mode("bogus").is_err());
+    }
+
+    #[test]
+    fn forwarded_headers_accepts_three_modes_only() {
+        assert_eq!(normalise_forwarded_headers(" Append ").unwrap(), "append");
+        assert_eq!(normalise_forwarded_headers("replace").unwrap(), "replace");
+        assert_eq!(normalise_forwarded_headers("off").unwrap(), "off");
+        assert!(normalise_forwarded_headers("passthrough").is_err());
+    }
+
+    #[test]
     fn clone_pool_falls_back_when_the_source_pool_is_foreign() {
         let mapped = Uuid::new_v4();
         let fallback = Uuid::new_v4();
@@ -6531,18 +7299,22 @@ mod tests {
             name: "source".to_string(),
             domain: "source.example.com".to_string(),
             alternate_domains: vec!["alt.example.com".to_string()],
+            target_tags: Vec::new(),
             status: "active".to_string(),
             plan: "free".to_string(),
             cache_quota_mb: 1024,
             cache_max_file_size_mb: Some(64),
             cache_type_limits_mb: None,
             cache_type_policy: None,
+            image_optimization: None,
+            response_compression_enabled: false,
             trust_proxy_headers: true,
             trusted_header: "x-real-ip".to_string(),
             trust_last_hop: false,
             failover_policy: "inherit".to_string(),
             trusted_proxy_ranges: vec!["10.0.0.0/8".to_string()],
             trusted_proxy_group_ids: vec![group_id],
+            forwarded_headers: "append".to_string(),
             origin_verify_cert: Some(true),
             downstream_timeout_secs: 30,
             response_replace: None,

@@ -62,7 +62,25 @@ Point your domain's DNS to the WAFred server:
 
 ### Step 4: SSL Certificate
 
-See [SSL Certificate Management](#ssl-certificate-management) below.
+A new site is created with **HTTPS on and a self-signed certificate** the
+control plane generates for the site's hostnames. The handshake succeeds, but
+no browser trusts that certificate, so `https://<domain>` shows a warning until
+you replace it. The site page now says so in a banner; the certificate itself is
+managed on the **SSL** tab.
+
+To serve a publicly trusted certificate:
+
+- **ACME (Let's Encrypt)** — mark the edge node that terminates TLS as an ACME
+  issuer (**Agents → [node] → Set as issuer**, or `PATCH /api/v1/agents/{id}`
+  with `{"acme_issuer": true}`), then create an ACME certificate for the site
+  (**SSL → New certificate**, HTTP-01, `activate`). A remote agent is a
+  consumer by default; without the issuer flag the order is stripped from its
+  bundle and the site keeps serving the generated leaf.
+- **Upload** — import the PEM/key under **SSL → New certificate** and activate
+  it.
+
+Until either lands, the generated leaf keeps serving (issue #132), so HTTPS
+never breaks mid-flight. See [SSL Certificate Management](#ssl-certificate-management).
 
 ### Cloning a Site
 
@@ -132,6 +150,21 @@ With trust enabled, IP block lists, rate limiting (CC), access rules and the
 client IP recorded in logs are all derived from that header. Only enable it
 when every request really passes through the proxy — otherwise visitors could
 spoof their IP by sending the header themselves.
+
+### Forwarded headers to the origin
+
+Trust decides what this proxy *believes*; the forwarding mode decides what the
+origin *receives*. They are separate settings on the Basic page:
+
+| Mode | What the origin receives |
+|------|--------------------------|
+| **Append** (default) | `X-Forwarded-For: <trusted chain>, <peer>`. Untrusted prefixes a client sent are dropped first, so the first entry is the client IP this proxy resolved. Also sends `X-Real-IP`, `X-Forwarded-Proto/Host/Port`. |
+| **Replace** | The inbound `X-Forwarded-For` is discarded and replaced with the single client IP this proxy resolved. The other standard headers are still sent. |
+| **Do not send** | The inbound `X-Forwarded-For`, `X-Real-IP` and `Forwarded` are removed and nothing is added — for origins that resolve the real client IP themselves. |
+
+A new site defaults to **Append**. The client-supplied `Forwarded` header is
+always removed. Only a direct peer inside the trusted proxy ranges (see above)
+can influence the chain; for a direct visitor the chain is just the TCP peer.
 
 ### Origin Pools
 
@@ -299,6 +332,29 @@ Each rule defines a condition and an action:
 - `rate_limit` — Apply rate limiting
 - `log` — Log only, do not block
 - `redirect` — Redirect to a URL
+
+**Named IP groups in a condition.** Instead of pasting ranges, a condition can
+reference an IP group by its stable key — the value shown on the IP Groups page,
+which survives a rename:
+
+```text
+ip.src in ip.src.group("trusted_networks-123456781234")
+ip.src not in ip.src.group("blocked_ranges-abcdef123456")
+```
+
+The reference is only valid on the right-hand side of `in` / `not in` with
+`ip.src` on the left, and the group must be enabled and either global or linked
+to this site. The rule editor's **Named IP groups** inserter fills it in, and
+the same syntax works in rate-limit filters/exceptions and cache match
+expressions. The control plane rejects a reference to a group that is missing,
+disabled or out of scope, and refuses to delete, disable or unlink a group a
+rule still uses. The edge resolves the group when it compiles the rule; a
+reference it cannot resolve skips the whole rule (a skipped block rule protects
+nothing) and `not in` never matches while the group is unresolved, so a missing
+group cannot widen access. Only agents at the first release containing this
+feature can evaluate it — older agents skip such rules, so upgrade them first.
+See the [API docs](api.md#ip-groups) for the group's `group_key` and the
+endpoint reference.
 
 ### Managed Rules
 
@@ -556,6 +612,60 @@ looks like `http.request.uri.path matches "(?i)\.(?:png|jpg)$"` — and
 disables the preset so the same requests are not matched twice. Use it when
 a preset is almost right but needs conditions the preset cannot express.
 
+### Response Compression
+
+Use **Site → Caching → Response compression** to let the edge compress
+eligible HTTP responses when the client advertises gzip, Brotli, or Zstandard
+support. PingWAF can compress a plain response from the origin and passes
+through responses that already have a content encoding. Compression happens
+when sending the response, so it works with or without caching, including
+on cache hits. The switch defaults to off for each site.
+
+Long-lived `text/event-stream` responses are left uncompressed — a compressor
+would buffer the events — as are responses carrying `Cache-Control:
+no-transform` or a byte range. Plain responses get `Vary: Accept-Encoding` so
+a shared cache cannot reuse an identity response for a client that accepts
+compression. Compression can enable BREACH-style attacks when a response mixes
+a secret with attacker-controlled input; keep the switch off for such pages.
+
+### Image Optimization
+
+**Site → Cache → Image optimization** switches on the data plane's
+`image_optim` plugin for this site. When enabled, a JPEG or PNG response is
+re-encoded into the first of the site's **output formats** (`WebP`, `AVIF`)
+that the request's `Accept` header lists — and only then; a client that accepts
+neither gets the original bytes. The qualities (`PNG`, `JPEG`, `AVIF`, `WebP`,
+1-100) and the AVIF encoder speed (1 = slowest and smallest, 10 = fastest) tune
+the trade-off per site. WebP is encoded lossily by default (quality 80); a
+WebP quality of 100 means lossless, which is usually *larger* than an already
+compressed source and is only useful for images that must stay pixel-exact.
+
+Three properties are worth knowing before turning it on:
+
+- **The cache keeps one variant per accepted format.** The plugin extends the
+  cache key with the image types the request's `Accept` header lists, so a
+  client that accepts WebP/AVIF and one that accepts neither are different
+  entries: the first is stored optimized, the second keeps the origin bytes.
+  The plugin runs at the upstream stage, so what is stored is the response the
+  client received — a later hit with the same accepted formats is served as
+  stored, and a client with a different `Accept` set is a different key.
+- **Only plain, sized image responses are touched.** The plugin acts on a
+  `200` with `Content-Type: image/jpeg` or `image/png`, a `Content-Length` of at
+  most 16 MiB, and a request whose `Accept` header explicitly lists the chosen
+  format. Everything else — a chunked image (no declared length), a `HEAD`, a
+  `206` range, a `304`, an image over 16 MiB, or a client that only sent
+  `Accept: */*` — passes through with the origin's bytes and content type. The
+  response gains `Vary: Accept`, so a CDN in front of the edge caches the
+  variants apart. If a corrupt image fails to decode, the origin's bytes are
+  sent rather than an empty body.
+- **The binary must be built with the `imageoptim` feature** (the release
+  artifacts and the Docker image are). A build without it accepts the policy but
+  logs one warning per site and leaves responses untouched.
+
+Turning the switch on does not rewrite entries cached before it: those were
+stored under a key without the accepted-format suffix, so the next request
+simply misses and fills the new variant.
+
 ### Cache Purging
 
 Purge cached content immediately:
@@ -595,6 +705,24 @@ Sites → [site] → Certificates → Add → Let's Encrypt
   - DNSPod (Tencent Cloud) — `tencent`
   - Huawei Cloud — `huawei`
   - Amazon Route 53 — `route53`
+  - Hurricane Electric — `he`
+
+Hurricane Electric uses the dns.he.net account login password for hosted DNS
+record management. Use a dedicated account instead of a personal account.
+Accounts with two-factor authentication (2FA) cannot use this form login.
+Set `username` and `password` in the DNS provider configuration. Prefer
+`$ENV:HE_Password` and set `HE_Password` in the issuing process's environment.
+
+A literal password is stored in clear text in the control-plane database under
+`acme_dns_config`, can appear in certificate API responses and backups, and
+is sent to the issuer agent in its configuration. In standalone Pingap,
+`dns_service_url` holds the literal password in clear text in the configured
+file or etcd storage. With an environment reference, these settings carry the
+reference and the issuer resolves it at runtime.
+
+This provider is best-effort. It uses the dns.he.net HTML management forms
+because there is no official hosted-record management API for this workflow.
+A page change can break zone discovery or TXT record creation and cleanup.
 
 Route 53 uses the AWS SDK credential chain of the issuing process (an EC2
 instance role on AWS, or the standard `AWS_*` environment/configuration). Set
@@ -606,6 +734,18 @@ the CA validates the order. Other values (`manual`, `digitalocean`, `cloudxns`)
 are not accepted for managed DNS-01; rows written before this check are
 migrated back to HTTP-01.
 
+The TXT record's zone is resolved per provider, not by splitting the hostname
+at the first dot. The public suffix list narrows the candidates
+(`mh.example.com`, `example.com` for `_acme-challenge.mh.example.com`) and the
+provider's own hosted zones decide the longest match, so a certificate for
+`*.mh.example.com` works whether `example.com` or `mh.example.com` is the
+hosted zone. Aliyun and Tencent discover the zone from the provider's
+"domain does not exist" answer, so existing credentials need no extra
+permission; Cloudflare and Huawei query each candidate. If no candidate
+matches, the failure names the provider, the record name and the candidates
+tried instead of silently calling the DNS API. No configuration change is
+needed.
+
 The control plane imports the issuer's local ACME state only when the entry is
 ACME-managed, matches the certificate row's hostname set, and is currently
 valid: expired, not-yet-valid, older-than-stored, and (unless
@@ -613,6 +753,21 @@ valid: expired, not-yet-valid, older-than-stored, and (unless
 rejected with a warning instead of being pushed to agents.
 
 Certificates auto-renew 30 days before expiry.
+
+**A pending order never takes HTTPS down.** Selecting an ACME certificate keeps
+the site's generated self-signed leaf in place until the issued PEM actually
+reaches the control plane: the leaf is what the edge presents meanwhile, and the
+order runs alongside it. Without that fallback the site would have no
+certificate at all, and every handshake for it would fail with
+`ERR_SSL_VERSION_OR_CIPHER_MISMATCH` (Cloudflare reports "SSL handshake
+failed").
+
+Issuance runs on an agent marked as an **ACME issuer**. The embedded all-in-one
+data plane is marked automatically; a remote agent is a consumer until an
+operator marks it (see [ACME issuer scope](#acme-issuer-scope)). When no issuer
+agent serves the site, the certificate read APIs return a warning that the order
+will never run — the site keeps serving the fallback leaf, and the certificate
+stays `pending` until an issuer is designated or the PEM is uploaded.
 
 ### Manual Upload
 
@@ -1135,14 +1290,53 @@ behaviour, and the highest-memory mode. On a multi-site fleet, narrow it:
 Agents → [agent] → Manage sites
 ```
 
-- **All sites** — the default; the agent carries every site its key owner has.
+- **All sites** — the default; the agent carries every site its key owner has
+  and terminates TLS for all of them.
 - **Selected sites** — only the checked sites are pushed. The rule bundle,
   certificate set and per-site caches then scale with the selection instead of
   the whole account; an empty selection leaves the agent idle until assigned.
+  The selection is also the set of sites this node **terminates TLS** for:
+  a site that is not selected presents no certificate on this node. The picker
+  shows each site's HTTPS state (self-signed / trusted / pending) next to the
+  checkbox, and the summary line counts the self-signed ones.
 
 The assignment is validated against the API key's owner and takes effect
 immediately for a connected agent; an offline node receives it on reconnect.
-The same setting is available as `PUT /api/v1/agents/{id}/sites`.
+The same setting is available as `PUT /api/v1/agents/{id}/sites`, and from the
+other direction: a site's **SSL** page lists every agent, shows which ones
+serve the site and toggles the assignment in place. The same card selects the
+certificate's **issuer node** (`acme_issuer_agent_id`) next to the certificate
+it applies to. A node on **All sites** is included automatically and cannot be
+excluded from the site page; switch it to **Selected sites** on the Agents page
+first. When several nodes serve one site, point the domain at all of them
+(multiple A records or a load balancer).
+
+### Site delivery by tag
+
+Assigning sites one node at a time does not scale to a fleet, so a site can
+name the **clusters** it runs on instead:
+
+1. Tag the nodes (**Agents → [agent] → Tags**, or `PATCH /api/v1/agents/{id}`
+   with `{"tags": ["region:hk", "role:edge"]}`). Tags are lowercased and
+   limited to letters, digits, `-`, `_`, `.` and `:`, at most 32 per entity.
+2. On the site, open **Basic → Delivery scope** and switch from **Follow each
+   node's site scope** to **Deliver by tag**, then add one or more tags
+   (`PUT /api/v1/sites/{id}` with `{"target_tags": [...]}`).
+
+Every node carrying **any** of the tags receives the site's whole bundle — WAF
+and cache rules, routes, TLS posture and the certificate. A non-empty
+`target_tags` outranks the node's own site scope, so a new edge that carries
+the tag joins the cluster without anyone assigning the site to it. Empty
+`target_tags` keeps the previous behaviour. The console shows how many nodes
+match while you type, and warns when none do — a tag-targeted site with no
+matching node is never delivered. The site's SSL page switches to a read-only
+"delivered by tag" summary, and the agent's **Manage sites** dialog marks such
+sites as not assignable by hand.
+
+Changing a site's tags re-pushes the site to the nodes that gained it and
+pushes a fresh bundle to the nodes that lost it, so an edge cannot keep
+serving a site it is no longer targeted for. Changing a node's tags re-pushes
+that node's whole bundle for the same reason.
 
 ### ACME issuer scope
 
@@ -1160,10 +1354,21 @@ credentials come from the issuer's own runtime.
   **Agents → [agent]**.
 - Mark consumer-only edges `acme_issuer=false` so a compromised edge cannot
   open orders or read the provider token. The console shows the scope in the
-  agent detail panel.
+  agent detail panel, as a role chip in the agent list and as a switch under
+  **Sites and certificates**, together with the certificates that depend on
+  the node. When a pending order is served only by consumers, the detail panel
+  says so and offers to promote the node in place.
+- The ACME certificate form runs the same check before it submits: it lists
+  the serving agents that may issue, offers a one-click promotion when none
+  can, and blocks the submit until the operator either promotes a node or
+  explicitly chooses to queue the order anyway.
 
 A control-plane-only deployment with no embedded issuer has no issuer until one
-is marked. A remote issuer that is marked (and assigned to the site) can return
+is marked. A certificate whose site no issuer serves cannot complete its order:
+the console shows the certificate as `pending` and its `warnings` say the order
+will never run, while the site keeps serving the generated fallback leaf (see
+[Automatic (ACME / Let's Encrypt)](#automatic-acme--lets-encrypt)). A remote
+issuer that is marked (and assigned to the site) can return
 its issued PEM over the authenticated `PublishCertificate` gRPC call: the
 control plane validates the caller, the site assignment, the certificate's
 hostname set, the key/leaf pair and the certificate's validity before promoting
@@ -1184,6 +1389,37 @@ certificate to one agent, set `acme_issuer_agent_id` on the certificate (the
 Leave it empty to keep the agent-level scope (the embedded all-in-one issuer
 and single-agent deployments need no designation). The designated agent must
 already be marked `acme_issuer=true` and serve the certificate's site.
+
+### Adding an edge node
+
+**Agents → Add node.** The dialog mints an agent key and builds the command
+that installs and starts the node:
+
+- **Name** — labels the key in the key list (defaults to a timestamp).
+- **Control-plane address** — the gRPC endpoint the node dials, pre-filled from
+  the dashboard address (`https://<dashboard-host>:9090`). Change it when agents
+  reach the control plane through a different host or port. It must be a bare
+  `http(s)://host[:port]`; anything else is refused before a command is built.
+
+The generated command adapts to the certificate the control plane serves on its
+gRPC port (the same certificate as the console listener):
+
+- **Self-signed** (the default until a certificate is uploaded): the command is
+  a multi-line block that first writes the trust anchor to
+  `/tmp/pingwaf-cp-ca.pem` and then passes `--server-ca-cert`, so it works on a
+  fresh host with no extra flags. The dialog also offers **Download CA
+  certificate** for a manual or scripted install.
+- **Uploaded**: treated as a publicly trusted chain, so the command stays a
+  one-liner and nothing is pinned (pinning an uploaded leaf would break the node
+  at renewal).
+- When the address is not one of the certificate's SANs, the command adds
+  `--server-tls-name <san>` automatically and the dialog says which name is
+  used. If the certificate names no DNS host at all, the dialog shows a warning
+  instead — upload a certificate covering the host, or dial a name it carries.
+
+Replace the control-plane certificate only with re-enrolment in mind: nodes pin
+the self-signed anchor, so a new pair (Settings → Control plane HTTPS) requires
+running the newly generated command on each node.
 
 ### Monitoring Agents
 
@@ -1586,6 +1822,48 @@ Block or allow traffic by country and ASN:
 
 A "Requests by country" chart (last 24 hours) sits next to the policy editor.
 
+### Post-quantum TLS
+
+PingWAF can negotiate the hybrid post-quantum key exchange
+**`X25519MLKEM768`** on TLS 1.3 while keeping the classical groups as a
+fallback:
+
+| Mode | Downstream / upstream behaviour |
+|------|---------------------------------|
+| **Prefer** (default) | Offers `X25519MLKEM768` first, then `X25519`/`P-256`; a client or origin without PQ support still connects. |
+| **Require** | OpenSSL downstream listener: accepts only the hybrid group (TLS 1.3); non-PQ peers fail the handshake. The rustls backend and origin pools keep TLS 1.2 (see below). |
+| **Off** | Classical groups only. |
+
+The downstream mode is set on the site's **SSL** page; each origin pool has
+its own policy on the pool dialog (`Inherit` follows the deployment default).
+OpenSSL needs **3.5+** (the container image ships it); on an older runtime
+`prefer` falls back to classical and `require` is refused. The rustls build
+uses the **aws-lc-rs** provider with `prefer-post-quantum`.
+
+The TLS 1.3 floor is enforced by the **OpenSSL downstream listener**. The
+rustls backend ignores `require`/`off` (it keeps the provider's PQ-first
+default and TLS 1.2), and an origin pool's `require` only pins the TLS 1.3
+group list, so a TLS 1.2 origin can still complete a classical handshake;
+pingora 0.9.1 exposes no version floor for those two paths. With `require`,
+the listener forces both the TLS floor and ceiling to 1.3, so a site's
+`max_tls_version=1.2` is raised instead of leaving a range that accepts no
+protocol.
+
+A `pq_mode` change is pushed to the edge immediately but takes effect when
+the data plane rebuilds its TLS listener, i.e. on the next edge restart; a
+running listener keeps the groups it started with. Plan a restart when
+switching to `require` (or away from it) so a non-PQ peer is refused from the
+moment the console says it is.
+
+The site's **SSL** page shows a **TLS posture** card: protocol, the
+negotiated key-exchange group (or the configured preference before the first
+handshake sample arrives), the PQ state, the served certificate's key and
+signature algorithm, and the TLS backend. The agent probes each origin pool's
+TLS handshake every few minutes and reports the negotiated group, so the
+upstream row answers whether the origin supports PQ (unknown until the first
+probe completes). The backend row describes the edge that serves the site,
+reported by the agent rather than assumed from the control plane.
+
 ### Global IP Groups
 
 **IP Groups** (in the sidebar) manages named collections of IP ranges, either **global** (applied to all sites) or **per-site** (assigned to selected sites). Each group has an action: `block` or `allow`.
@@ -1604,6 +1882,15 @@ A background scheduler refreshes enabled subscriptions when their interval elaps
 One group, **Cloudflare**, is seeded on first boot: the official Cloudflare IP ranges from `https://api.cloudflare.com/client/v4/ips`, refreshed daily. It starts disabled — enable it once you know how it fits your traffic.
 
 Site IP rules can reference a group instead of enumerating ranges; see [IP Rules](#ip-rules) above.
+
+A very large group (hundreds of thousands of CIDRs) makes the per-agent
+configuration bundle large. The control plane sends each group's ranges once
+per bundle (sites reference them by key), raises the gRPC message limit to
+64 MiB and negotiates Zstd compression, so such a deployment still syncs. If a
+node cannot apply a bundle, the Agents page shows **Configuration not applied**
+with the expected and reported hashes, and the agent's log carries the reason.
+Agents older than 0.33.20 keep the legacy per-site group form and the previous
+4 MiB client limit — upgrade them to get the compact bundle.
 
 ### Path Scopes for Access Restrictions
 

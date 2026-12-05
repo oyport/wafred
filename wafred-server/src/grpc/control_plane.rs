@@ -61,8 +61,8 @@ use crate::models::{
     access_log, action, agent, agent_blocked_ip, agent_metric, agent_sites,
     agent_status, api_key, certificate_events, certificate_links, geo_rules,
     host_sample, ip_access_rules, path_exceptions, security_event, site,
-    site_basic_auth, site_certificates, site_oidc, tunnel_connector,
-    tunnel_session, tunnel_status,
+    site_basic_auth, site_certificates, site_oidc, site_ssl,
+    site_upstream_pools, tunnel_connector, tunnel_session, tunnel_status,
 };
 
 /// Stream type returned by the server-streaming RPCs.
@@ -427,9 +427,13 @@ impl ControlPlaneService {
     ) -> Result<SiteConfig, Status> {
         let sites = self.visible_sites(row).await?;
         let ids: Vec<Uuid> = sites.iter().map(|site| site.id).collect();
-        let mut config = build_site_config(&self.db, Some(&ids))
-            .await
-            .map_err(db_status)?;
+        let mut config = build_site_config(
+            &self.db,
+            Some(&ids),
+            crate::grpc::agent_wants_compact_ip_groups(row.version.as_deref()),
+        )
+        .await
+        .map_err(db_status)?;
         crate::grpc::scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
         Ok(config)
     }
@@ -545,6 +549,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                     site_id: Set(site_id),
                     site_scope: Set("all".to_string()),
                     acme_issuer: Set(acme_issuer),
+                    // Operator-assigned labels: a registering agent never
+                    // supplies them.
+                    tags: Set(Vec::new()),
                     hostname: Set(payload.hostname.clone()),
                     // The label is the operator's: a registering agent never
                     // supplies or clears it.
@@ -688,7 +695,7 @@ impl ControlPlaneTrait for ControlPlaneService {
             if let Some(peer) = peer_ip {
                 persist_peer_ip(&db, agent_id, &peer).await;
             }
-            persist_heartbeat(&db, agent_id, &first, &registry).await;
+            persist_heartbeat(&db, agent_id, &first, &registry, &visible).await;
             reconcile_agent_config(&db, &registry, agent_id, &first).await;
             persist_host_samples(&db, agent_id, &first.host_samples).await;
             persist_blocked_ips(
@@ -718,7 +725,8 @@ impl ControlPlaneTrait for ControlPlaneService {
                 registry
                     .record_heartbeat(agent_id, heartbeat_metrics(&message))
                     .await;
-                persist_heartbeat(&db, agent_id, &message, &registry).await;
+                persist_heartbeat(&db, agent_id, &message, &registry, &visible)
+                    .await;
                 reconcile_agent_config(&db, &registry, agent_id, &message)
                     .await;
                 persist_host_samples(&db, agent_id, &message.host_samples)
@@ -1660,9 +1668,15 @@ impl ControlPlaneTrait for ControlPlaneService {
                     "agent is not allowed to read this site",
                 ));
             }
-            let mut config = build_site_config(&self.db, Some(&[id]))
-                .await
-                .map_err(db_status)?;
+            let mut config = build_site_config(
+                &self.db,
+                Some(&[id]),
+                crate::grpc::agent_wants_compact_ip_groups(
+                    row.version.as_deref(),
+                ),
+            )
+            .await
+            .map_err(db_status)?;
             crate::grpc::scope_acme_for_agent(
                 &mut config,
                 row.id,
@@ -2005,6 +2019,7 @@ async fn persist_heartbeat(
     agent_id: Uuid,
     message: &AgentHeartbeat,
     registry: &AgentRegistry,
+    visible: &[Uuid],
 ) {
     // Method attribution (see wafred-profiler): the timer books the `db`
     // module row as well.
@@ -2093,6 +2108,78 @@ async fn persist_heartbeat(
 
     if let Err(err) = active.update(db).await {
         tracing::warn!(%agent_id, error = %err, "could not persist heartbeat");
+    }
+
+    // Latest upstream TLS probe per pool, restricted to the pools of the
+    // sites this agent serves (the pool id alone must not let one tenant
+    // stamp another tenant's pool).
+    for posture in &message.upstream_tls_posture {
+        let Some(pool_id) = parse_optional_uuid(&posture.pool_id) else {
+            continue;
+        };
+        if posture.kx_group.is_empty() {
+            continue;
+        }
+        let Ok(Some(pool)) = site_upstream_pools::Entity::find_by_id(pool_id)
+            .one(db)
+            .await
+        else {
+            continue;
+        };
+        if !visible.contains(&pool.site_id) {
+            continue;
+        }
+        let mut active: site_upstream_pools::ActiveModel = pool.into();
+        active.last_kx_group = Set(Some(posture.kx_group.clone()));
+        active.last_pq = Set(Some(posture.pq));
+        active.last_probed_at = Set(Some(Utc::now()));
+        if let Err(err) = active.update(db).await {
+            tracing::warn!(
+                %agent_id,
+                %pool_id,
+                error = %err,
+                "could not persist the upstream TLS probe"
+            );
+        }
+    }
+
+    // Latest downstream TLS posture per site. Best-effort: a missing row
+    // (a site deleted between the handshake and the heartbeat) is skipped.
+    for posture in &message.tls_posture {
+        let Some(site_id) = parse_optional_uuid(&posture.site_id) else {
+            continue;
+        };
+        if posture.kx_group.is_empty() && posture.tls_version.is_empty() {
+            continue;
+        }
+        let Ok(Some(row)) = site_ssl::Entity::find()
+            .filter(site_ssl::Column::SiteId.eq(site_id))
+            .one(db)
+            .await
+        else {
+            continue;
+        };
+        let mut active: site_ssl::ActiveModel = row.into();
+        if !posture.tls_version.is_empty() {
+            active.last_tls_version = Set(Some(posture.tls_version.clone()));
+        }
+        if !posture.kx_group.is_empty() {
+            active.last_kx_group = Set(Some(posture.kx_group.clone()));
+        }
+        active.last_pq = Set(Some(posture.pq));
+        active.last_posture_at = Set(Some(Utc::now()));
+        if !message.tls_backend.is_empty() {
+            active.last_tls_backend = Set(Some(message.tls_backend.clone()));
+        }
+        active.last_pq_available = Set(Some(message.pq_available));
+        if let Err(err) = active.update(db).await {
+            tracing::warn!(
+                %agent_id,
+                %site_id,
+                error = %err,
+                "could not persist the TLS posture sample"
+            );
+        }
     }
 
     persist_site_certificates(db, &message.site_statuses).await;
@@ -4108,8 +4195,13 @@ fn filter_heartbeat_sites(heartbeat: &mut AgentHeartbeat, visible: &[Uuid]) {
     heartbeat
         .blocked_ips
         .retain(|blocked| site_stamp_is_visible(&blocked.site_id, visible));
+    let posture_before = heartbeat.tls_posture.len();
+    heartbeat
+        .tls_posture
+        .retain(|posture| site_stamp_is_visible(&posture.site_id, visible));
     let dropped = (statuses_before - heartbeat.site_statuses.len())
-        + (blocked_before - heartbeat.blocked_ips.len());
+        + (blocked_before - heartbeat.blocked_ips.len())
+        + (posture_before - heartbeat.tls_posture.len());
     if dropped > 0 {
         tracing::warn!(
             dropped,
@@ -4267,14 +4359,14 @@ mod tests {
     /// `failed` with the real reason, without touching anything else.
     #[test]
     fn simulated_failure_event_fails_the_pending_certificate() {
-        let event = "acme_failed domain=mirror.liveflowhub.com,www.mirror.liveflowhub.com \
+        let event = "acme_failed domain=acme-test.example.test,www.acme-test.example.test \
                      reason=ACME instant error: API error: Invalid response from \
-                     http://mirror.liveflowhub.com/.well-known/acme-challenge/abc: 404 \
+                     http://acme-test.example.test/.well-known/acme-challenge/abc: 404 \
                      (urn:ietf:params:acme:error:unauthorized)";
         let failure = parse_acme_failure(event).expect("D03 event must parse");
         assert_eq!(
             failure.domains,
-            vec!["mirror.liveflowhub.com", "www.mirror.liveflowhub.com"]
+            vec!["acme-test.example.test", "www.acme-test.example.test"]
         );
         assert!(failure.reason.contains("404"), "{}", failure.reason);
 

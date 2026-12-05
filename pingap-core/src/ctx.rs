@@ -113,6 +113,18 @@ pub trait ModifyResponseBody: Sync + Send {
     }
 }
 
+/// The key-exchange group a TLS handshake negotiated.
+#[derive(Debug, Clone)]
+pub struct TlsKxInfo {
+    /// Group name as the TLS stack reports it (e.g. `X25519MLKEM768`).
+    pub group: String,
+    /// Whether the group is a hybrid post-quantum one.
+    pub pq: bool,
+    /// `negotiated` when read from the handshake; `configured` when the
+    /// backend could not expose it.
+    pub source: &'static str,
+}
+
 /// Information about a single client connection.
 #[derive(Default)]
 pub struct ConnectionInfo {
@@ -136,6 +148,10 @@ pub struct ConnectionInfo {
     pub tls_version: Option<Cow<'static, str>>,
     /// The TLS cipher used for the connection, if any.
     pub tls_cipher: Option<Cow<'static, str>>,
+    /// The TLS 1.3 key-exchange group the handshake negotiated, if known.
+    pub tls_kx_group: Option<Cow<'static, str>>,
+    /// Whether the negotiated group is a hybrid post-quantum one.
+    pub tls_pq: Option<bool>,
     /// Organization (O) of the client certificate, when the client presented
     /// one that passed the listener's verification.
     pub tls_peer_organization: Option<String>,
@@ -241,6 +257,13 @@ pub trait LocationInstance: Send + Sync {
     fn rewrite_upstream_path(&self, _header: &mut RequestHeader) {}
     fn standard_proxy_headers(&self) -> bool {
         false
+    }
+    /// How the proxy forwards client-identity headers upstream.
+    ///
+    /// `None` keeps the legacy behaviour (`standard_proxy_headers` decides
+    /// between append and passthrough); a value is the site's explicit mode.
+    fn forwarded_headers(&self) -> Option<crate::ForwardedHeadersMode> {
+        None
     }
     /// Returns the proxy header to upstream
     fn headers(&self) -> Option<&Vec<(HeaderName, HeaderValue, bool)>>;
@@ -374,6 +397,10 @@ pub struct CacheInfo {
 /// Optional features like tracing, plugins, and response modifications.
 #[derive(Default)]
 pub struct Features {
+    /// Private per-request state carried between plugin lifecycle stages.
+    /// Dropped automatically when the request context is released.
+    pub plugin_state:
+        Option<AHashMap<&'static str, Box<dyn std::any::Any + Send + Sync>>>,
     /// A map of custom variables for request processing.
     pub variables: Option<AHashMap<String, String>>,
     /// The uri the client asked for, when the location has rewritten it.
@@ -565,6 +592,10 @@ pub struct DigestDetail {
     pub tls_version: Option<Cow<'static, str>>,
     /// TLS cipher suite in use if using HTTPS
     pub tls_cipher: Option<Cow<'static, str>>,
+    /// TLS 1.3 key-exchange group, when the backend exposed it.
+    pub tls_kx_group: Option<Cow<'static, str>>,
+    /// Whether the negotiated group is a hybrid post-quantum one.
+    pub tls_pq: Option<bool>,
     /// Organization of the client certificate, when one was presented and
     /// verified against the listener's CA store.
     pub tls_peer_organization: Option<String>,
@@ -626,6 +657,11 @@ pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
         // Clone the Cow: Borrowed(&'static str) is allocation-free.
         tls_version: Some(ssl_digest.version.clone()),
         tls_cipher: Some(ssl_digest.cipher.clone()),
+        tls_kx_group: ssl_digest
+            .extension
+            .get::<TlsKxInfo>()
+            .map(|info| Cow::Owned(info.group.clone())),
+        tls_pq: ssl_digest.extension.get::<TlsKxInfo>().map(|info| info.pq),
         tls_peer_organization: ssl_digest.organization.clone(),
         tls_peer_serial: ssl_digest.serial_number.clone(),
         tls_peer_cert_digest: (!ssl_digest.cert_digest.is_empty())

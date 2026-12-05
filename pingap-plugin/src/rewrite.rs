@@ -2091,6 +2091,9 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
             rewrite_rules: Vec<proto::RewriteRule>,
         ) -> proto::SiteConfig {
             proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -2109,6 +2112,7 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,

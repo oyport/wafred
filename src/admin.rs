@@ -64,6 +64,10 @@ pub async fn run(cli: WafredCli) -> anyhow::Result<()> {
         WafredCommand::Mode { command } => mode_command(command).await,
         WafredCommand::Security { command } => security_command(command).await,
         WafredCommand::Config { command } => config_command(command).await,
+        WafredCommand::Version { check } => {
+            crate::upgrade::print_version(check)
+        },
+        WafredCommand::Upgrade(opts) => crate::upgrade::upgrade(&opts),
         WafredCommand::Server(_)
         | WafredCommand::Agent(_)
         | WafredCommand::AllInOne(_) => {

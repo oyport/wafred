@@ -15,6 +15,8 @@ import { ProxyTrustCard } from './ProxyTrustCard'
 import { DownstreamTimeoutCard } from './DownstreamTimeoutCard'
 import { HostPortBindingsCard } from './HostPortBindingsCard'
 import { OriginVerifyCertCard } from './OriginVerifyCertCard'
+import { DeliveryScopeCard } from './DeliveryScopeCard'
+import { ForwardedHeadersCard } from './ForwardedHeadersCard'
 import { OriginPoolsSection } from './OriginPoolsSection'
 import { RoutesSection } from './RoutesSection'
 import { PoolDialog, type PoolDialogRequest } from './PoolDialog'
@@ -145,6 +147,9 @@ export function BasicPage() {
             />
           )}
           {siteQuery.data && (
+            <ForwardedHeadersCard site={siteQuery.data.site} />
+          )}
+          {siteQuery.data && (
             /* Remount when the server value changes so an unsaved draft is
                 replaced by the authoritative value after a save/refetch. */
             <DownstreamTimeoutCard
@@ -155,6 +160,14 @@ export function BasicPage() {
           <HostPortBindingsCard key={siteId} siteId={siteId} />
         </CardBody>
       </Card>
+
+      {/* Delivery scope: which nodes receive this site's rules and cert. */}
+      {siteQuery.data && (
+        <DeliveryScopeCard
+          key={siteQuery.data.site.id}
+          site={siteQuery.data.site}
+        />
+      )}
 
       {/* ── Group 2: origin & failover ────────────────────────────────── */}
       <Card className="mt-6">

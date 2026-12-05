@@ -180,6 +180,7 @@ pub fn parse_leaf_chain_certificates(
             not_after: validity.not_after.timestamp(),
             not_before: validity.not_before.timestamp(),
             issuer: x509.issuer.to_string(),
+            self_signed: x509.subject().to_string() == x509.issuer.to_string(),
             ..Default::default()
         });
     }
@@ -211,6 +212,13 @@ pub struct Certificate {
     pub not_before: i64,
     /// Distinguished Name (DN) of the certificate issuer
     pub issuer: String,
+    /// Whether the leaf is self-signed (subject DN equals issuer DN).
+    ///
+    /// The control plane's generated fallback leaf is self-signed. An ACME
+    /// order must replace it, not treat it as the issued certificate, so the
+    /// issuer task forces a new order whenever this is true.
+    #[serde(default)]
+    pub self_signed: bool,
 }
 impl Certificate {
     /// Extracts the Common Name (CN) from the certificate issuer field,
@@ -261,7 +269,8 @@ pub use loaded_certificate::LoadedCertificate;
 pub use rcgen;
 pub use self_signed::new_self_signed_certificate_validity_service;
 pub use tls_backend::{
-    install_default_crypto_provider, validate_servers_tls_for_backend,
+    install_default_crypto_provider, openssl_version_number, pq_supported,
+    validate_servers_tls_for_backend,
 };
 pub use tls_certificate::TlsCertificate;
 pub use validity_checker::new_certificate_validity_service;
@@ -331,6 +340,9 @@ sBKkA3gCXFaZ5aP4vm9QdFS+LBgfxMXFoPd8tp9ylT+pv4q/NF4I6Q6YnHW3YPM=
         assert_eq!(2106446761, cert.not_after);
         assert_eq!("mkcert vicanso@tree", cert.get_issuer_common_name());
         assert_eq!(true, cert.valid(2));
+        // A root CA is self-signed: the ACME task must not treat one as an
+        // issued certificate.
+        assert!(cert.self_signed);
         let expired = Certificate {
             not_after: 1_000_000_000,
             ..Default::default()

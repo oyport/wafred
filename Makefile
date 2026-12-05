@@ -171,7 +171,7 @@ release-full:
 # embedded dashboard. This is the artifact install.sh --mode agent downloads;
 # `edge` only gates code, so it shares the cargo cache with the full build.
 release-agent:
-	cargo build --release --bin wafred-agent --features=tracing,edge
+	cargo build --release --bin wafred-agent --features=tracing,imageoptim,edge
 	ls -lh target/release/wafred-agent
 
 # The full feature set on the rustls TLS backend (no OpenSSL in the binary)

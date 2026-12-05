@@ -44,6 +44,7 @@ const features = {
         "libinjection heuristics for SQLi and XSS plus Aho-Corasick multi-pattern matching for the rest.",
         "Cloudflare-style expressions such as http.request.uri.path contains \"/admin\" and ip.src in {10.0.0.0/8}.",
         "Anomaly scoring aggregates every match into one verdict per request.",
+        "Static assets are cached by content family, and JPEG/PNG responses can be re-encoded to WebP or AVIF per site (`image_optim`), toggled on the caching page.",
       ],
       note: "normalize → signatures → expression → anomaly score",
       scene: {
@@ -130,13 +131,14 @@ const features = {
       id: "tls",
       icon: "lock",
       kicker: "TLS",
-      title: "Certificates issued and rotated at the edge",
-      lead: "ACME runs on the data plane, and the control plane always knows what each agent currently holds.",
+      title: "Certificates and post-quantum TLS at the edge",
+      lead: "ACME runs on the data plane, and the control plane always knows what each agent currently holds. TLS 1.3 can prefer the hybrid post-quantum group X25519MLKEM768.",
       points: [
         "Automatic ACME / Let's Encrypt issuance and renewal with HTTP-01 and DNS-01 challenges.",
         "DNS-01 through Aliyun, Cloudflare, Tencent Cloud DNSPod, Huawei Cloud or manual DNS.",
         "Per-site certificate status (valid, expiring soon, expired) reported over heartbeats, plus a searchable ACME event log.",
         "HSTS and forced HTTPS at the edge, mutual TLS with console-issued client certificates and immediate revocation.",
+        "Post-quantum key exchange: TLS 1.3 prefers the hybrid X25519MLKEM768 group, with X25519/P-256 fallback; the policy is configurable per site (downstream) and per origin pool (upstream).",
       ],
       note: "Origin certificate verification is an explicit switch, deployment-wide or per pool.",
       scene: {

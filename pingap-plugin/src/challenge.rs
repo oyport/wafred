@@ -2325,6 +2325,9 @@ cookie_secret = "test-secret"
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![
                     proto::Site {
                         host_bindings: vec![],
@@ -2345,6 +2348,7 @@ cookie_secret = "test-secret"
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     },
                     proto::Site {
                         host_bindings: vec![],
@@ -2363,6 +2367,7 @@ cookie_secret = "test-secret"
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     },
                 ],
                 config_hash: "hash-1".to_string(),

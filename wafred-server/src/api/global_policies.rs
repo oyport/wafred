@@ -38,8 +38,8 @@ use crate::models::global_policy_defaults::{
     GlobalWafDefaults,
 };
 use crate::models::{
-    action, bot_protection, challenge_settings, geo_rules, ip_groups, site,
-    site_ai_crawl_settings, site_ssl, tls_version, trusted_header,
+    action, bot_protection, challenge_settings, geo_rules, ip_groups, pq_mode,
+    site, site_ai_crawl_settings, site_ssl, tls_version, trusted_header,
     waf_settings,
 };
 
@@ -1162,6 +1162,13 @@ async fn set_tls_inherit(
                 always_use_https: Set(g.always_use_https),
                 http1_enabled: Set(g.http1_enabled),
                 http2_enabled: Set(g.http2_enabled),
+                pq_mode: Set(pq_mode::PREFER.to_string()),
+                last_tls_version: Set(None),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_posture_at: Set(None),
+                last_tls_backend: Set(None),
+                last_pq_available: Set(None),
                 tls_policy_inherit_global: Set(inherit),
                 created_at: Set(Utc::now()),
             }

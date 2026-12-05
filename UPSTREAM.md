@@ -49,6 +49,9 @@ WAFred 是独立维护、保持独立品牌特性的项目，基于 Apache-2.0 �
   - WAFred 1.0.0 初始基线最接近 PingWAF `v0.32.17`。本次移入路径范围访问控制、受认证保护且默认关闭的 Agent 自升级、Agent 对端地址/版本展示、访问日志上游状态和 `Server-Timing` 数据，以及请求扫描资源限制、Passkey/MCP 权限校验、挑战通行凭据 Host 绑定、双栈客户端地址规范化、Agent 快照持久化和 TLS 握手超时修复。
 - **PingWAF `v0.32.31` → `v0.33.3`（2026-11-27，合并提交 `e932f752`，上游 `7a94c170`，整理至 `6a4b0faf`）**：
   - 移入出向隧道（重命名为 `wafred-tunnel`）、Amazon Route 53 DNS-01 签发、ASN 流量分析、站点自签证书续期、请求体截断与共享 IP 规则修复，并完成全部自有 crate 与协议标识向 `wafred-*` / `/_wafred/*` / `__wafred_clearance` / `x-wafred-*` 的迁移收尾。
+- **PingWAF `v0.33.3` → `v0.33.27`（2026-12-05，WAFred 1.0.8，同步分支 `codex/pingwaf-sync-v0.33.27`；上游 `bd5e0269`）**：
+  - 纳入上游 168 个提交，包含命名 IP 组与表达式引用、Agent 标签和定向站点下发、后量子 TLS 策略及握手姿态探测、转发头策略、路由错误页、Telegram 通知、响应压缩、图片优化和 Hurricane Electric DNS-01。
+  - 保留 WAFred 的彩虹 DNS、全局策略继承、路径限制、端口池和部署定制；将上游新增的 12 个数据库迁移编号调整为 `114`–`125`，避免覆盖现有迁移，并统一修正新增安装器、CLI、Agent 注册、默认响应头和 crate 引用中的 PingWAF 命名。
 
 ### B. 同步 `pingap-upstream`（代理底座安全修复，按需人工移植）
 

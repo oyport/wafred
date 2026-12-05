@@ -66,7 +66,7 @@ esac
 
 # perl rather than sed: BSD and GNU sed disagree about in-place editing, and
 # this runs on both a maintainer's mac and CI.
-perl -0pi -e "s/(\\[workspace\\.package\\]\\nversion = \")[^\"]+(\")/\${1}$NEW\${2}/" "$MANIFEST"
+perl -0pi -e "s/(\\[workspace\\.package\\]\\r?\\nversion = \")[^\"]+(\")/\${1}$NEW\${2}/" "$MANIFEST"
 perl -pi -e "s/^(pingap-[a-z0-9]+ = \\{ version = \")[^\"]+(\")/\${1}$NEW\${2}/" "$MANIFEST"
 
 updated="$(current_version)"
