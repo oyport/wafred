@@ -18,6 +18,8 @@
 
 - Applied upstream TLS posture, ACME zone selection, large IP-group editor,
   compression stream handling, agent enrollment and protocol-size fixes.
+- Populated site SSL responses with the selected certificate details and live
+  upstream post-quantum TLS status.
 - Kept WAFred's schema history append-only by assigning the upstream migrations
   new identifiers `114`–`125`; restored WAFred package, command, path, header,
   environment, and installer naming where upstream used PingWAF identifiers.

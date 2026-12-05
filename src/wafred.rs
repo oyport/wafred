@@ -3315,19 +3315,13 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
         cache_dir = %config.cache_dir,
         "starting WAFred in Agent mode (data plane only)"
     );
-    // The tunnel listener starts before the data plane: the registry it
-    // installs is what the configuration build asks for bridge addresses, and
-    // the heartbeat reports it from the first tick.
     if let Some(addr) = config.tunnel_addr.clone() {
         let _ = start_tunnel_listener(&addr, &config.cache_dir).await;
     }
     let agent = wafred_agent::start_agent(config).await?;
-    // Opt-in self-upgrade: follows the control plane's build, then re-execs
-    // this process (see `wafred_agent::upgrade`).
     let upgrade = wafred_agent::upgrade::spawn(Arc::clone(&agent));
     info!(target: LOG_TARGET, "WAFred agent is running, starting data plane proxy");
 
-    // Start the data plane proxy in the background
     let rule_cache = Arc::clone(&agent.rule_cache);
     let proxy_handle = tokio::spawn(async move {
         if let Err(e) = start_data_plane(rule_cache).await {
@@ -3335,7 +3329,6 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
         }
     });
 
-    // Wait for shutdown signal
     shutdown_signal().await;
     upgrade.abort();
     agent.shutdown().await;
@@ -3343,8 +3336,7 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Connect to the database, run migrations, and create a bootstrap API key
-/// for the embedded agent in all-in-one mode.
+/// Spawns periodic TLS posture probes for configured origin servers.
 #[cfg(not(feature = "edge"))]
 fn spawn_tls_probe() {
     tokio::spawn(async {
@@ -3606,41 +3598,6 @@ fn probe_downstream_one(
         },
     );
     Some(())
-}
-
-pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
-    info!(target: LOG_TARGET,
-        server_url = %config.server_url,
-        cache_dir = %config.cache_dir,
-        "starting WAFred in Agent mode (data plane only)"
-    );
-    // The tunnel listener starts before the data plane: the registry it
-    // installs is what the configuration build asks for bridge addresses, and
-    // the heartbeat reports it from the first tick.
-    if let Some(addr) = config.tunnel_addr.clone() {
-        let _ = start_tunnel_listener(&addr, &config.cache_dir).await;
-    }
-    let agent = wafred_agent::start_agent(config).await?;
-    spawn_tls_probe();
-    // Opt-in self-upgrade: follows the control plane's build, then re-execs
-    // this process (see `wafred_agent::upgrade`).
-    let upgrade = wafred_agent::upgrade::spawn(Arc::clone(&agent));
-    info!(target: LOG_TARGET, "WAFred agent is running, starting data plane proxy");
-
-    // Start the data plane proxy in the background
-    let rule_cache = Arc::clone(&agent.rule_cache);
-    let proxy_handle = tokio::spawn(async move {
-        if let Err(e) = start_data_plane(rule_cache).await {
-            error!(target: LOG_TARGET, error = %e, "data plane proxy exited with error");
-        }
-    });
-
-    // Wait for shutdown signal
-    shutdown_signal().await;
-    upgrade.abort();
-    agent.shutdown().await;
-    proxy_handle.abort();
-    Ok(())
 }
 
 /// Connect to the database, run migrations, and create a bootstrap API key
@@ -5562,11 +5519,11 @@ mod tests {
         )
         .expect("config should build");
 
-        let category = config
+        let waf = config
             .plugins
             .get("wafred:waf")
-            .and_then(|c| c.get("category"))
-            .and_then(|v| v.as_str());
+            .expect("the WAF plugin must exist");
+        let category = waf.get("category").and_then(|v| v.as_str());
         assert_eq!(category, Some("waf"));
         // A site without a posture row must land on the documented monitor
         // default, not the plugin's fail-closed parse of an empty mode.

@@ -4506,10 +4506,12 @@ async fn show_ssl(
         .one(&state.db)
         .await?;
     let globals = crate::api::global_policies::load(&state.db).await?;
-    Ok(Json(
-        crate::api::global_policies::resolve_ssl(row, &globals)
-            .map(SslResponse::from),
-    ))
+    let mut response = crate::api::global_policies::resolve_ssl(row, &globals)
+        .map(SslResponse::from);
+    if let Some(response) = response.as_mut() {
+        enrich_ssl_response(&state.db, id, response).await?;
+    }
+    Ok(Json(response))
 }
 
 /// `PUT /api/v1/sites/{site_id}/ssl` — creates or replaces the site's TLS entry.
@@ -6005,6 +6007,7 @@ mod tests {
                 last_posture_at: None,
                 last_tls_backend: None,
                 last_pq_available: None,
+                tls_policy_inherit_global: false,
                 self_signed,
                 certificate_id: None,
                 mtls_enabled: false,
@@ -6085,6 +6088,7 @@ mod tests {
                 last_posture_at: None,
                 last_tls_backend: None,
                 last_pq_available: None,
+                tls_policy_inherit_global: false,
                 self_signed,
                 certificate_id,
                 mtls_enabled: false,

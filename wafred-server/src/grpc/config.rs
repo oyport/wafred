@@ -42,7 +42,7 @@ use crate::api::waf_settings::{
 use crate::models::{
     acme_challenge, action, bot_protection, cache_rules, certificate_links,
     challenge_settings, characteristic, client_cert_status, defense_settings,
-    error_pages, geo_rules, ip_access_rules, ip_group_sites, ip_groups, mode,
+    error_pages, geo_rules, ip_access_rules, ip_groups, mode,
     mtls_client_certificate, oidc_provider, path_exceptions, path_restrictions,
     rate_limit_rules, rewrite_rules, rule, rule_groups, site, site_basic_auth,
     site_certificates, site_host_bindings, site_oidc,
@@ -2503,6 +2503,9 @@ mod tests {
             origin_verify_cert: None,
             downstream_timeout_secs: 60,
             response_replace: None,
+            proxy_trust_inherit_global: true,
+            downstream_timeout_inherit_global: true,
+            cache_type_policy_inherit_global: true,
             created_at: timestamp,
             updated_at: timestamp,
         };
