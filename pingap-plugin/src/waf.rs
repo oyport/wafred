@@ -10367,6 +10367,7 @@ inspect_body = true"###,
                         geo: Some(proto::GeoConfig {
                             enabled: true,
                             blocked_countries: vec![country.clone()],
+                            exempt_ips: vec!["8.8.4.0/24".to_string()],
                             action: proto::WafAction::Block as i32,
                             ..Default::default()
                         }),
@@ -10387,6 +10388,16 @@ inspect_body = true"###,
             &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
         )
         .unwrap();
+
+        assert_eq!(
+            lookup_country_addr("8.8.4.4".parse().unwrap()),
+            Some(country.clone()),
+            "the exempt client must otherwise match the blocked country"
+        );
+        assert!(
+            run_request(&plugin, "8.8.4.4").await
+                == RequestPluginResult::Continue
+        );
 
         let RequestPluginResult::Respond(resp) =
             run_request(&plugin, "8.8.8.8").await

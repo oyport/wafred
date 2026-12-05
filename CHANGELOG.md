@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added per-site geographic restriction exemptions for IP addresses and CIDR
+  ranges, with global policy inheritance and agent enforcement.
+
 ## [WAFred 1.0.8] - 2026-12-05
 
 ### Added

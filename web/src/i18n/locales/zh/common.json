@@ -2745,6 +2745,8 @@
       "noCountriesFound": "没有匹配的国家/地区。",
       "blockedAsns": "阻止的 ASN",
       "blockedAsnsHint": "阻止整个自治系统。",
+      "exemptIps": "例外 IP（白名单）",
+      "exemptIpsHint": "每行或以逗号分隔输入 IP 或 CIDR。这些客户端不受本站点的国家和 ASN 限制，其他防护规则仍然生效。",
       "asn": "ASN",
       "noAsns": "暂无阻止的 ASN",
       "invalidAsn": "请输入有效的 ASN 编号。",
@@ -3775,7 +3777,7 @@
       "blockedAsns": "封禁 ASN 列表",
       "blockedAsnsHint": "每行或逗号分隔，支持 AS13335 或 13335 格式。",
       "exemptIps": "例外 IP（白名单）",
-      "exemptIpsHint": "每行一个 IP 或 CIDR。这些客户端不受国家和 ASN 限制（如自有服务器、办公出口、监控探针）。对继承本策略的站点生效；自定义地域设置的站点可改用 IP 放行规则。"
+      "exemptIpsHint": "每行一个 IP 或 CIDR。这些客户端不受国家和 ASN 限制（如自有服务器、办公出口、监控探针）。对继承本策略的站点生效；站点也可在自定义地域策略中单独设置。"
     },
     "proxyTrust": {
       "description": "为部署在 CDN 或前置反向代理后的所有跟随站点统一配置真实客户端 IP 提取方式。"

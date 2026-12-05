@@ -2745,6 +2745,8 @@
       "noCountriesFound": "No countries match your search.",
       "blockedAsns": "Blocked ASNs",
       "blockedAsnsHint": "Deny entire autonomous systems.",
+      "exemptIps": "Exempt IPs (whitelist)",
+      "exemptIpsHint": "Enter IPs or CIDR ranges, one per line or separated by commas. These clients skip this site's country and ASN restrictions; other protection rules still apply.",
       "asn": "ASN",
       "noAsns": "No blocked ASNs",
       "invalidAsn": "Enter a valid ASN number.",
@@ -3775,7 +3777,7 @@
       "blockedAsns": "Blocked ASNs",
       "blockedAsnsHint": "One per line or comma-separated (e.g. AS13335 or 13335).",
       "exemptIps": "Exempt IPs (whitelist)",
-      "exemptIpsHint": "One IP or CIDR per line. These clients skip the country and ASN restriction (e.g. your servers, office egress, monitors). Applies to sites that inherit this policy; sites with custom geo settings can use an IP allow rule instead."
+      "exemptIpsHint": "One IP or CIDR per line. These clients skip the country and ASN restriction (e.g. your servers, office egress, monitors). Applies to sites that inherit this policy; sites with custom geo settings can set their own exemptions."
     },
     "proxyTrust": {
       "description": "Shared trusted forwarded-header and proxy CIDR/group configuration for sites behind CDNs or proxies."

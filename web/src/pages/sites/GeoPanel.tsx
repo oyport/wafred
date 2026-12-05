@@ -21,12 +21,14 @@ import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
+import { Textarea } from '@/components/ui/Textarea'
 import { Select } from '@/components/ui/Select'
 import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { SkeletonStat } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { errorMessage } from '@/api/errors'
 import {
   geoApi,
   geoKeys,
@@ -56,6 +58,7 @@ export function GeoPanel() {
   const [config, setConfig] = useState<GeoConfig | null>(null)
   const [dirty, setDirty] = useState(false)
   const [asnInput, setAsnInput] = useState('')
+  const [exemptText, setExemptText] = useState('')
 
   const configQuery = useQuery({
     queryKey: geoKeys.config(siteId),
@@ -80,6 +83,7 @@ export function GeoPanel() {
     setSync({ config: serverConfig, failed: loadFailed })
     if (serverConfig) {
       setConfig(serverConfig)
+      setExemptText((serverConfig.exempt_ips ?? []).join('\n'))
       setDirty(false)
     } else if (loadFailed) {
       setConfig(defaultGeoConfig(siteId))
@@ -102,16 +106,19 @@ export function GeoPanel() {
         mode: payload.mode,
         countries: payload.countries,
         blocked_asns: payload.blocked_asns,
+        exempt_ips: exemptText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean),
         block_unknown: payload.block_unknown,
         action: payload.action,
         ...normalizePathScope(payload.path, payload.match_type),
       }),
     onSuccess: (saved) => {
       setConfig(saved)
+      setExemptText((saved.exempt_ips ?? []).join('\n'))
       setDirty(false)
       toast.success(t('pages.geo.saved'))
       invalidate()
     },
+    onError: (error) => toast.error(t('common.saveFailed'), errorMessage(error)),
   })
 
   const toggleInherit = useMutation({
@@ -119,6 +126,7 @@ export function GeoPanel() {
       geoApi.update(siteId, { inherit_global: inherit }),
     onSuccess: (saved) => {
       setConfig(saved)
+      setExemptText((saved.exempt_ips ?? []).join('\n'))
       setDirty(false)
       toast.success(t('pages.geo.saved'))
       invalidate()
@@ -302,6 +310,28 @@ export function GeoPanel() {
                   selected={config.countries}
                   disabled={!canWrite}
                   onChange={(countries) => patch({ countries })}
+                />
+              </CardBody>
+            </Card>
+
+            {/* Geographic policy exemptions */}
+            <Card>
+              <CardHeader
+                title={t('pages.geo.exemptIps')}
+                description={t('pages.geo.exemptIpsHint')}
+              />
+              <CardBody>
+                <Textarea
+                  aria-label={t('pages.geo.exemptIps')}
+                  mono
+                  rows={3}
+                  disabled={!canEditGeo}
+                  value={exemptText}
+                  placeholder={'203.0.113.10\n198.51.100.0/24'}
+                  onChange={(e) => {
+                    setExemptText(e.target.value)
+                    setDirty(true)
+                  }}
                 />
               </CardBody>
             </Card>

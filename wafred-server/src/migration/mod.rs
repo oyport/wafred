@@ -139,6 +139,7 @@ pub mod m20240101_000122_tls_settings;
 pub mod m20240101_000123_site_ssl_tls_posture;
 pub mod m20240101_000124_site_ssl_agent_backend;
 pub mod m20240101_000125_site_response_compression;
+pub mod m20240101_000127_geo_exempt_ips;
 
 use sea_orm_migration::prelude::*;
 
@@ -288,6 +289,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000123_site_ssl_tls_posture::Migration),
             Box::new(m20240101_000124_site_ssl_agent_backend::Migration),
             Box::new(m20240101_000125_site_response_compression::Migration),
+            Box::new(m20240101_000127_geo_exempt_ips::Migration),
         ]
     }
 }
@@ -299,7 +301,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 127);
+        assert_eq!(migrations.len(), 128);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

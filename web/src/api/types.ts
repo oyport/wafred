@@ -2825,6 +2825,8 @@ export interface GeoConfig {
   countries: string[]
   /** ASN numbers, optionally prefixed with `AS` (e.g. `AS13335`). */
   blocked_asns: string[]
+  /** IP addresses or CIDR ranges exempt from country and ASN restrictions. */
+  exempt_ips?: string[]
   block_unknown: boolean
   action: GeoAction | string
   /** Path scope; empty = every path of the site. */

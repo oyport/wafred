@@ -1361,10 +1361,7 @@ fn ip_group_to_proto(row: &ip_groups::Model, compact: bool) -> IpAccessRule {
 }
 
 /// Converts stored geo rules into the protocol representation.
-fn geo_to_proto(
-    row: Option<&geo_rules::Model>,
-    exempt_ips: Vec<String>,
-) -> GeoConfig {
+fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
     match row {
         Some(g) => GeoConfig {
             enabled: g.enabled,
@@ -1383,7 +1380,7 @@ fn geo_to_proto(
             action: action::to_proto(&g.action),
             path: g.path.clone(),
             match_type: path_match_type(&g.match_type),
-            exempt_ips,
+            exempt_ips: g.exempt_ips.clone(),
         },
         None => GeoConfig {
             enabled: false,
@@ -1862,13 +1859,6 @@ pub async fn build_rule_bundle_with_groups(
         .collect();
     let referenced_groups = load_referenced_groups(db, &ip_rules).await?;
     let geo_row = load_geo_rules(db, site_row.id).await?;
-    // Exempt IPs are a global-baseline feature: only sites that inherit the
-    // geo policy pick them up; custom sites use their own IP allow rules.
-    let geo_exempt_ips = if geo_row.as_ref().is_some_and(|r| r.inherit_global) {
-        globals.parsed_geo().exempt_ips
-    } else {
-        Vec::new()
-    };
     let geo = crate::api::global_policies::resolve_geo(geo_row, &globals);
     let challenge = crate::api::global_policies::resolve_challenge(
         load_challenge_settings(db, site_row.id).await?,
@@ -2032,7 +2022,7 @@ pub async fn build_rule_bundle_with_groups(
             })
             .chain(ip_groups.iter().map(|row| ip_group_to_proto(row, compact)))
             .collect(),
-        geo: Some(geo_to_proto(geo.as_ref(), geo_exempt_ips)),
+        geo: Some(geo_to_proto(geo.as_ref())),
         cache_rules: caches
             .iter()
             .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
@@ -2461,6 +2451,26 @@ pub async fn build_site_config(
 mod tests {
     use super::*;
     use crate::models::route_match_type;
+
+    #[test]
+    fn geo_exempt_ips_reach_agent_config() {
+        let row = geo_rules::Model {
+            id: Uuid::new_v4(),
+            site_id: Uuid::new_v4(),
+            enabled: true,
+            mode: "block_list".into(),
+            countries: vec!["US".into()],
+            blocked_asns: vec![],
+            exempt_ips: vec!["192.0.2.0/24".into()],
+            block_unknown: false,
+            action: "block".into(),
+            path: String::new(),
+            match_type: "prefix".into(),
+            inherit_global: false,
+            updated_at: Utc::now(),
+        };
+        assert_eq!(geo_to_proto(Some(&row)).exempt_ips, vec!["192.0.2.0/24"]);
+    }
 
     #[test]
     fn forwarded_headers_proto_maps_three_modes() {

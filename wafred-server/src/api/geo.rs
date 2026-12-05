@@ -40,6 +40,8 @@ pub struct UpdateGeoRequest {
     #[serde(default)]
     pub blocked_asns: Option<Vec<String>>,
     #[serde(default)]
+    pub exempt_ips: Option<Vec<String>>,
+    #[serde(default)]
     pub block_unknown: Option<bool>,
     #[serde(default)]
     pub action: Option<String>,
@@ -237,6 +239,7 @@ async fn update_geo(
         || payload.mode.is_some()
         || payload.countries.is_some()
         || payload.blocked_asns.is_some()
+        || payload.exempt_ips.is_some()
         || payload.block_unknown.is_some()
         || payload.action.is_some()
         || payload.path.is_some()
@@ -294,6 +297,11 @@ async fn update_geo(
             .filter(|a| !a.is_empty())
             .collect();
         active.blocked_asns = Set(normalised);
+    }
+    if let Some(exempt_ips) = payload.exempt_ips {
+        active.exempt_ips = Set(
+            crate::api::global_policies::validate_geo_exempt_ips(&exempt_ips)?,
+        );
     }
     if let Some(block_unknown) = payload.block_unknown {
         active.block_unknown = Set(block_unknown);
@@ -369,6 +377,7 @@ async fn find_or_create(
         mode: Set(geo_mode::BLOCK_LIST.to_string()),
         countries: Set(Vec::new()),
         blocked_asns: Set(Vec::new()),
+        exempt_ips: Set(Vec::new()),
         block_unknown: Set(false),
         action: Set(action::BLOCK.to_string()),
         path: Set(String::new()),

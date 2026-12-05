@@ -489,8 +489,15 @@ fn validate_geo_defaults(
         )?;
     cfg.path = path;
     cfg.match_type = match_type;
+    cfg.exempt_ips = validate_geo_exempt_ips(&cfg.exempt_ips)?;
+    Ok(cfg)
+}
+
+pub(crate) fn validate_geo_exempt_ips(
+    ips: &[String],
+) -> Result<Vec<String>, ApiError> {
     let mut exempt: Vec<String> = Vec::new();
-    for raw in &cfg.exempt_ips {
+    for raw in ips {
         let ip = raw.trim();
         if ip.is_empty() {
             continue;
@@ -511,8 +518,7 @@ fn validate_geo_defaults(
             "at most 1000 exempt IP entries are allowed".to_string(),
         ));
     }
-    cfg.exempt_ips = exempt;
-    Ok(cfg)
+    Ok(exempt)
 }
 
 async fn validate_proxy_trust_defaults(
@@ -1086,6 +1092,7 @@ async fn set_geo_inherit(
                 mode: Set(g.mode.clone()),
                 countries: Set(g.countries.clone()),
                 blocked_asns: Set(g.blocked_asns.clone()),
+                exempt_ips: Set(g.exempt_ips.clone()),
                 block_unknown: Set(g.block_unknown),
                 action: Set(g.action.clone()),
                 path: Set(g.path.clone()),
@@ -1108,6 +1115,7 @@ pub(crate) fn apply_geo_defaults_to_active(
     active.mode = Set(g.mode.clone());
     active.countries = Set(g.countries.clone());
     active.blocked_asns = Set(g.blocked_asns.clone());
+    active.exempt_ips = Set(g.exempt_ips.clone());
     active.block_unknown = Set(g.block_unknown);
     active.action = Set(g.action.clone());
     active.path = Set(g.path.clone());
@@ -1362,6 +1370,7 @@ pub fn resolve_geo(
         row.mode = g.mode;
         row.countries = g.countries;
         row.blocked_asns = g.blocked_asns;
+        row.exempt_ips = g.exempt_ips;
         row.block_unknown = g.block_unknown;
         row.action = g.action;
         row.path = g.path;
@@ -1510,6 +1519,7 @@ pub(crate) async fn seed_new_site_inheritance(
         mode: Set(g.mode),
         countries: Set(g.countries),
         blocked_asns: Set(g.blocked_asns),
+        exempt_ips: Set(g.exempt_ips),
         block_unknown: Set(g.block_unknown),
         action: Set(g.action),
         path: Set(g.path),
@@ -1581,6 +1591,62 @@ mod tests {
             cache_type_policy: None,
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn geo_exempt_ips_validate_and_deduplicate() {
+        let ips = vec![
+            " 192.0.2.1 ".into(),
+            "2001:db8::/32".into(),
+            "192.0.2.1".into(),
+            " ".into(),
+        ];
+        assert_eq!(
+            validate_geo_exempt_ips(&ips).unwrap(),
+            vec!["192.0.2.1", "2001:db8::/32"]
+        );
+        assert!(validate_geo_exempt_ips(&["192.0.2.999".into()]).is_err());
+        let too_many: Vec<String> = (0..1001)
+            .map(|i| format!("10.0.{}.{}/32", i / 256, i % 256))
+            .collect();
+        assert!(validate_geo_exempt_ips(&too_many).is_err());
+    }
+
+    #[test]
+    fn geo_exempt_ips_follow_inheritance_and_switch_to_custom() {
+        let mut globals = sample_globals();
+        globals.geo_defaults =
+            serde_json::json!({"exempt_ips": ["198.51.100.0/24"]});
+        let row = geo_rules::Model {
+            id: Uuid::new_v4(),
+            site_id: Uuid::new_v4(),
+            enabled: true,
+            mode: "block_list".into(),
+            countries: vec![],
+            blocked_asns: vec![],
+            exempt_ips: vec!["192.0.2.1".into()],
+            block_unknown: false,
+            action: "block".into(),
+            path: String::new(),
+            match_type: "prefix".into(),
+            inherit_global: false,
+            updated_at: Utc::now(),
+        };
+        assert_eq!(
+            resolve_geo(Some(row.clone()), &globals).unwrap().exempt_ips,
+            vec!["192.0.2.1"]
+        );
+        let mut inherited = row;
+        inherited.inherit_global = true;
+        assert_eq!(
+            resolve_geo(Some(inherited.clone()), &globals)
+                .unwrap()
+                .exempt_ips,
+            vec!["198.51.100.0/24"]
+        );
+        let mut active: geo_rules::ActiveModel = inherited.into();
+        apply_geo_defaults_to_active(&mut active, &globals.parsed_geo());
+        assert_eq!(active.exempt_ips.unwrap(), vec!["198.51.100.0/24"]);
     }
 
     #[test]
