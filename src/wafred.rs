@@ -3336,10 +3336,7 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Connect to the database, run migrations, and create a bootstrap API key
-/// for the embedded agent in all-in-one mode.
-///
-/// Runs periodic TLS posture probes for configured origin servers.
+/// Spawns periodic TLS posture probes for configured origin servers.
 #[cfg(not(feature = "edge"))]
 fn spawn_tls_probe() {
     tokio::spawn(async {
