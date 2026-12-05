@@ -360,6 +360,9 @@ pub(crate) fn relative_name(
 }
 
 /// Whether `name` is `zone` itself or a name below it, on a label boundary.
+// The Route 53 provider is optional, so this helper is unused in builds
+// without its `aws` feature.
+#[allow(dead_code)]
 pub(crate) fn in_zone(name: &str, zone: &str) -> bool {
     name == zone
         || name

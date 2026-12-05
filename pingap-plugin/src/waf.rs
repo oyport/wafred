@@ -1477,10 +1477,10 @@ impl AccessPolicy {
         if !geo.path.as_ref().is_none_or(|scope| scope.matches(path)) {
             return PolicyOutcome::NoMatch;
         }
-        if let (Some(exempt), Some(addr)) = (geo.exempt.as_ref(), addr) {
-            if exempt.is_match_addr(&addr) {
-                return PolicyOutcome::NoMatch;
-            }
+        if let (Some(exempt), Some(addr)) = (geo.exempt.as_ref(), addr)
+            && exempt.is_match_addr(&addr)
+        {
+            return PolicyOutcome::NoMatch;
         }
         let asn_denied = !geo.blocked_asns.is_empty()
             && addr.is_some_and(|addr| {
@@ -7658,6 +7658,7 @@ ml_threshold = 0.75
                 last_hop_only: true,
                 trusted_ranges: Vec::new(),
             },
+            forwarded_headers: None,
             response_replace: None,
             ai_crawl: None,
             oidc: None,
@@ -7734,7 +7735,7 @@ ml_threshold = 0.75
         let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
         cfg.monitor_managed_rules =
             vec!["WAFRED-1010".into(), "not-a-rule".into()];
-        let downgraded = build_site_engine(&cfg);
+        let downgraded = build_site_engine(&cfg, &HashMap::new());
         let v = downgraded.inspect(&r);
         assert_eq!(v.action, WafAction::Monitor, "details: {}", v.details);
         assert!(v.matched_rules.contains(&"WAFRED-1010".to_string()));

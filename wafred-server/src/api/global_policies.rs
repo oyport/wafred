@@ -1252,7 +1252,7 @@ fn default_active_model() -> global_policy_defaults::ActiveModel {
         )
         .unwrap_or(serde_json::Value::Null)),
         downstream_timeout_secs: Set(
-            crate::defaults::DEFAULT_SITE_DOWNSTREAM_TIMEOUT_SECS as i32,
+            crate::defaults::DEFAULT_SITE_DOWNSTREAM_TIMEOUT_SECS,
         ),
         tls_defaults: Set(serde_json::to_value(GlobalTlsDefaults::default())
             .unwrap_or(serde_json::Value::Null)),

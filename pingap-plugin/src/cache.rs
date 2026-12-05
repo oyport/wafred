@@ -1664,6 +1664,7 @@ purge_ip_list = ["192.168.1.1"]
             basic_auth: None,
             observation_mode: false,
             proxy_trust: wafred_agent::cache::ProxyTrustConfig::default(),
+            forwarded_headers: None,
             cache_settings: None,
             response_replace: None,
             ai_crawl: None,

@@ -381,6 +381,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          overwrite_files: true
           files: |
             wafred-${{ matrix.plat }}-${{ matrix.arch }}.tar.xz
             wafred-${{ matrix.plat }}-${{ matrix.arch }}.tar.xz.sha256
