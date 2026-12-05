@@ -1,5 +1,5 @@
 [package]
-name = "pingwaf-agent"
+name = "wafred-agent"
 version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
@@ -12,14 +12,14 @@ test-util = []
 # TLS backend passthrough: the upstream provider needs a TLS stack. The
 # host binary enables exactly one of these via its own feature chain.
 default = ["openssl"]
-openssl = ["pingap-upstream/openssl"]
-tls-rustls = ["pingap-upstream/tls-rustls"]
+openssl = ["pingap-upstream/openssl", "pingap-certificate/openssl"]
+tls-rustls = ["pingap-upstream/tls-rustls", "pingap-certificate/tls-rustls"]
 
 [dependencies]
-pingwaf-proto = { path = "../wafred-proto" }
+wafred-proto = { path = "../wafred-proto" }
 wafred-tunnel = { workspace = true }
 # Self-accounting for configuration sync; atomics only, no allocator hook.
-pingwaf-profiler = { path = "../wafred-profiler" }
+wafred-profiler = { path = "../wafred-profiler" }
 pingap-cache = { workspace = true }
 # Host-keyed caches must key on the same canonical form the request path
 # produces (`pingap_core::get_host` → `normalize_host`).
@@ -28,6 +28,8 @@ pingap-core = { workspace = true }
 # healthy_status()`; the provider itself is injected by the binary that
 # owns the proxy, mirroring `pingap_performance::set_metrics_upstream_provider`.
 pingap-upstream = { workspace = true }
+# TLS backend name and PQ capability for the heartbeat.
+pingap-certificate = { workspace = true }
 tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
 tokio-stream = { workspace = true, features = ["sync"] }

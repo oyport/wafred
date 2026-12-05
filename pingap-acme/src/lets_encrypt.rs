@@ -15,6 +15,7 @@
 use super::{AcmeDnsTask, Error, LOG_TARGET, Result, get_value_from_env};
 use crate::dns_ali::AliDnsTask;
 use crate::dns_cf::CfDnsTask;
+use crate::dns_he::HeDnsTask;
 use crate::dns_huawei::HuaweiDnsTask;
 use crate::dns_manual::{MANUAL_DNS_REMARK, ManualDnsTask};
 use crate::dns_rainbow::RainbowDnsTask;
@@ -255,6 +256,29 @@ fn retry_delay(failures: u32) -> Duration {
 /// The scan runs every tick so a newly created site is attempted within a
 /// minute. Failed certificate/domain pairs are skipped until their own
 /// exponential-backoff deadline, so retries stay bounded.
+/// Whether an ACME-managed certificate must be (re)issued.
+///
+/// A self-signed certificate is the control plane's generated fallback leaf
+/// (issue #132): it keeps the site reachable while the order is pending, but
+/// it is never the issued certificate. Treating it as valid would suppress the
+/// order forever, so it always forces issuance. The leaf keeps serving until
+/// the CA returns the real certificate.
+fn certificate_needs_issuance(
+    certificate: &Certificate,
+    buffer_days: u16,
+    domains: &[String],
+) -> bool {
+    if certificate.self_signed {
+        return true;
+    }
+    let needs_renewal = !certificate.valid(buffer_days);
+    let mut sorted_domains = domains.to_vec();
+    let mut cert_domains = certificate.domains.clone();
+    sorted_domains.sort();
+    cert_domains.sort();
+    needs_renewal || sorted_domains != cert_domains
+}
+
 async fn do_update_certificates(
     count: u32,
     config_manager: Arc<ConfigManager>,
@@ -290,18 +314,11 @@ async fn do_update_certificates(
         }
 
         let should_renew = match get_lets_encrypt_certificate(&config, name) {
-            Ok(Some(certificate)) => {
-                // check if certificate is valid or domains changed
-                let needs_renewal = !certificate.valid(item.buffer_days);
-                let domains_changed = {
-                    let mut sorted_domains = domains.clone();
-                    let mut cert_domains = certificate.domains.clone();
-                    sorted_domains.sort();
-                    cert_domains.sort();
-                    sorted_domains != cert_domains
-                };
-                needs_renewal || domains_changed
-            },
+            Ok(Some(certificate)) => certificate_needs_issuance(
+                &certificate,
+                item.buffer_days,
+                domains,
+            ),
             Ok(None) => true,
             Err(e) => {
                 error!(
@@ -995,6 +1012,17 @@ fn order_is_actionable(status: &OrderStatus) -> bool {
 /// 6. Submits the CSR and retrieves the signed certificate
 ///
 /// Returns a tuple of (certificate_chain_pem, private_key_pem)
+/// The full TXT record name of a DNS-01 challenge identifier.
+///
+/// A wildcard is validated through its base domain (`*.example.com` by
+/// publishing `_acme-challenge.example.com`), so the `*.` prefix is not part
+/// of the record name. Everything below the base domain stays: `*.mh.xxx.com`
+/// publishes `_acme-challenge.mh.xxx.com`.
+fn dns01_record_name(identifier: &str) -> String {
+    let identifier = identifier.strip_prefix("*.").unwrap_or(identifier);
+    format!("_acme-challenge.{identifier}")
+}
+
 async fn new_lets_encrypt(
     config_manager: Arc<ConfigManager>,
     production: bool,
@@ -1112,10 +1140,8 @@ async fn new_lets_encrypt(
                         message: "Dns01 challenge not found".to_string(),
                     })?;
                 let identifier = challenge.identifier().to_string();
-                let identifier =
-                    identifier.strip_prefix("*.").unwrap_or(&identifier);
                 let dns_txt_value = challenge.key_authorization().dns_value();
-                let acme_dns_name = format!("_acme-challenge.{identifier}");
+                let acme_dns_name = dns01_record_name(&identifier);
                 let task: Box<dyn AcmeDnsTask> = match params
                     .dns_provider
                     .as_str()
@@ -1130,6 +1156,7 @@ async fn new_lets_encrypt(
                     "huawei" => {
                         Box::new(HuaweiDnsTask::new(&params.dns_service_url)?)
                     },
+                    "he" => Box::new(HeDnsTask::new(&params.dns_service_url)?),
                     "rainbow" => {
                         Box::new(RainbowDnsTask::new(&params.dns_service_url)?)
                     },
@@ -1316,9 +1343,43 @@ async fn new_lets_encrypt(
 #[cfg(test)]
 mod tests {
     use super::is_valid_challenge_token;
-    use super::{UpdateCertificateParams, update_certificate_lets_encrypt};
+    use super::{
+        UpdateCertificateParams, certificate_needs_issuance,
+        update_certificate_lets_encrypt,
+    };
+    use pingap_certificate::Certificate;
     use pingap_config::new_file_config_manager;
     use std::sync::Arc;
+
+    /// A self-signed certificate is the control plane's generated fallback
+    /// leaf: it must never count as "already issued", or the order that would
+    /// replace it never runs (the site then serves a self-signed certificate
+    /// until it expires).
+    #[test]
+    fn a_self_signed_fallback_forces_a_new_order() {
+        let domains = vec!["example.com".to_string()];
+        let mut cert = Certificate {
+            domains: domains.clone(),
+            self_signed: true,
+            not_after: pingap_core::now_sec() as i64 + 365 * 24 * 3600,
+            ..Default::default()
+        };
+        assert!(certificate_needs_issuance(&cert, 0, &domains));
+
+        // The same certificate, once issued by a public CA, is left alone.
+        cert.self_signed = false;
+        assert!(!certificate_needs_issuance(&cert, 0, &domains));
+
+        // Expiry and hostname changes still force issuance as before.
+        cert.not_after = 1_000_000_000;
+        assert!(certificate_needs_issuance(&cert, 0, &domains));
+        cert.not_after = pingap_core::now_sec() as i64 + 365 * 24 * 3600;
+        assert!(certificate_needs_issuance(
+            &cert,
+            0,
+            &["other.example.com".to_string()]
+        ));
+    }
 
     /// Issue #213: a certificate defined in a combined file loads and serves,
     /// but cannot be addressed by the canonical key the save path uses. That
@@ -1476,18 +1537,18 @@ mod tests {
 
         let error = Error::Fail {
             category: "poll_ready".to_string(),
-            message: "API error: Invalid response from http://mirror.liveflowhub.com/.well-known/acme-challenge/abc: 404 (urn:ietf:params:acme:error:unauthorized)".to_string(),
+            message: "API error: Invalid response from http://acme-test.example.test/.well-known/acme-challenge/abc: 404 (urn:ietf:params:acme:error:unauthorized)".to_string(),
         };
         let message = acme_failure_event_message(
             &[
-                "mirror.liveflowhub.com".to_string(),
-                "www.mirror.liveflowhub.com".to_string(),
+                "acme-test.example.test".to_string(),
+                "www.acme-test.example.test".to_string(),
             ],
             &error,
         );
         assert!(message.starts_with(&format!("{ACME_FAILURE_MARKER} ")));
         assert!(message.contains(
-            "domain=mirror.liveflowhub.com,www.mirror.liveflowhub.com"
+            "domain=acme-test.example.test,www.acme-test.example.test"
         ));
         assert!(message.contains("404"));
         assert!(!message.contains('\n'));
@@ -1583,5 +1644,85 @@ mod tests {
         assert!(!order_is_actionable(&OrderStatus::Processing));
         assert!(!order_is_actionable(&OrderStatus::Valid));
         assert!(!order_is_actionable(&OrderStatus::Invalid));
+    }
+
+    /// The full DNS-01 flow, minus the CA: for every certificate shape the
+    /// bug report names, the TXT name the challenge publishes and the
+    /// `(zone, rr)` pair every provider API receives.
+    ///
+    /// A: apex. B: wildcard. C: apex + wildcard (one TXT name, two values).
+    /// D: multi-level wildcard with the registrable domain hosted.
+    /// E: the same name with `mh.xxx.com` delegated as its own hosted zone.
+    #[test]
+    fn test_dns01_names_and_zones_for_every_order_shape() {
+        use super::dns01_record_name;
+        use crate::dns_zone::{DnsRecord, RecordName, select_zone};
+
+        let resolve = |name: &str, hosted: &[&str]| {
+            let name = RecordName::parse("test", name).expect("record name");
+            let available: Vec<(String, usize)> = hosted
+                .iter()
+                .enumerate()
+                .map(|(index, zone)| ((*zone).to_string(), index))
+                .collect();
+            let (zone, _) =
+                select_zone("test", name.fqdn(), &available).expect("zone");
+            let record = DnsRecord::new("test", name.fqdn(), zone, "value")
+                .expect("record");
+            (record.fqdn, record.zone, record.rr)
+        };
+
+        // A: an apex certificate.
+        assert_eq!(
+            (
+                "_acme-challenge.example.com".to_string(),
+                "example.com".to_string(),
+                "_acme-challenge".to_string()
+            ),
+            resolve(&dns01_record_name("example.com"), &["example.com"])
+        );
+
+        // B: a wildcard is validated through its base domain.
+        assert_eq!(
+            "_acme-challenge.example.com",
+            dns01_record_name("*.example.com")
+        );
+
+        // C: apex and wildcard share one TXT name; both values live there.
+        let apex = dns01_record_name("example.com");
+        let wildcard = dns01_record_name("*.example.com");
+        assert_eq!(apex, wildcard);
+        let first = DnsRecord::new("test", &apex, "example.com", "value-apex")
+            .expect("first");
+        let second =
+            DnsRecord::new("test", &apex, "example.com", "value-wildcard")
+                .expect("second");
+        assert_eq!(first.zone, second.zone);
+        assert_eq!(first.rr, second.rr);
+        assert_ne!(first.value, second.value);
+
+        // D: a multi-level wildcard keeps the subdomain in the relative name
+        // when only the registrable domain is hosted.
+        assert_eq!(
+            (
+                "_acme-challenge.mh.xxx.com".to_string(),
+                "xxx.com".to_string(),
+                "_acme-challenge.mh".to_string()
+            ),
+            resolve(&dns01_record_name("*.mh.xxx.com"), &["xxx.com"])
+        );
+
+        // E: the same name with `mh.xxx.com` delegated as its own zone.
+        assert_eq!(
+            (
+                "_acme-challenge.mh.xxx.com".to_string(),
+                "mh.xxx.com".to_string(),
+                "_acme-challenge".to_string()
+            ),
+            resolve(
+                &dns01_record_name("*.mh.xxx.com"),
+                &["xxx.com", "mh.xxx.com"]
+            )
+        );
     }
 }

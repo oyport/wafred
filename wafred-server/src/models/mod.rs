@@ -32,6 +32,7 @@ pub mod control_plane_tls;
 pub mod defense_settings;
 pub mod error_pages;
 pub mod geo_rules;
+pub mod global_policy_defaults;
 pub mod host_samples;
 pub mod instance_settings;
 pub mod ip_access_rules;
@@ -55,6 +56,7 @@ pub mod site_basic_auth;
 pub mod site_oidc;
 pub mod site_visitors;
 pub mod sites;
+pub mod tls_settings;
 pub mod tunnels;
 pub mod users;
 pub mod visitor_auth_states;
@@ -109,9 +111,10 @@ pub use security_events::{
 };
 pub use site_visitors::site_visitors as site_visitor;
 pub use sites::{
-    acme_challenge, route_match_type, site_host_bindings, site_routes,
+    acme_challenge, pq_mode, route_match_type, site_host_bindings, site_routes,
     site_ssl, site_status, site_upstream_pools, site_upstreams, sites as site,
-    tls_version, trusted_header, ResponseReplaceConfig, ResponseReplaceRule,
+    tls_version, trusted_header, upstream_pq_mode, ResponseReplaceConfig,
+    ResponseReplaceRule,
 };
 pub use tunnels::{
     tunnel_connectors as tunnel_connector, tunnel_sessions as tunnel_session,

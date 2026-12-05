@@ -22,14 +22,14 @@ pub use registry::{
 };
 pub use tunnel_registry::TUNNEL_CONNECTORS;
 
-use pingwaf_proto::control_plane::{
-    server_command::Payload, ServerCommand, SiteConfig, UpdateSiteCommand,
-};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
+use wafred_proto::control_plane::{
+    server_command::Payload, ServerCommand, SiteConfig, UpdateSiteCommand,
+};
 
 use crate::api::agents::command_type;
 use crate::api::state::AppState;
@@ -37,10 +37,32 @@ use crate::config_history::{self, VersionScope};
 use crate::grpc::config::{build_site_config, now_timestamp};
 use crate::models::{agent, agent_sites, api_key, config_version, site};
 
+/// Whether a site belongs to an agent's visible set.
+///
+/// A site with `target_tags` is delivered by tag match alone: the agent's
+/// `site_scope` / `agent_sites` assignment is ignored, because the tags are
+/// the explicit "this site runs on that cluster" declaration — otherwise
+/// every new edge would need the site assigned to it by hand. A site without
+/// target tags keeps the legacy scope decision (`scope_allows`).
+pub(crate) fn site_is_visible(
+    target_tags: &[String],
+    agent_tags: &[String],
+    scope_allows: bool,
+) -> bool {
+    if target_tags.is_empty() {
+        return scope_allows;
+    }
+    target_tags
+        .iter()
+        .any(|tag| agent_tags.iter().any(|agent_tag| agent_tag == tag))
+}
+
 /// The sites an agent serves: its binding when it has one, otherwise every
 /// site owned by its API key's user. Mirrors the gRPC `visible_sites`, and is
 /// what an `UpdateSite` payload must carry — the agent applies the payload
 /// authoritatively, dropping any cached site the payload does not list.
+///
+/// A site's `target_tags` outrank the agent's scope: see [`site_is_visible`].
 pub(crate) async fn agent_visible_site_ids<C>(
     db: &C,
     agent_row: &agent::Model,
@@ -48,48 +70,42 @@ pub(crate) async fn agent_visible_site_ids<C>(
 where
     C: sea_orm::ConnectionTrait,
 {
-    if agent_row.site_scope == "selected" {
-        let Some(key_id) = agent_row.api_key_id else {
-            return Ok(Vec::new());
-        };
-        let Some(key) = api_key::Entity::find_by_id(key_id).one(db).await?
-        else {
-            return Ok(Vec::new());
-        };
-        let assigned: Vec<Uuid> = agent_sites::Entity::find()
-            .filter(agent_sites::Column::AgentId.eq(agent_row.id))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|row| row.site_id)
-            .collect();
-        if assigned.is_empty() {
-            return Ok(Vec::new());
-        }
-        // The assignment table is operator-managed, but ownership still
-        // decides what the key's user may see: an assignment of somebody
-        // else's site is ignored rather than leaked.
-        let sites = site::Entity::find()
-            .filter(site::Column::Id.is_in(assigned))
-            .filter(site::Column::UserId.eq(key.user_id))
-            .all(db)
-            .await?;
-        return Ok(sites.iter().map(|row| row.id).collect());
-    }
-    if let Some(site_id) = agent_row.site_id {
-        return Ok(vec![site_id]);
-    }
     let Some(key_id) = agent_row.api_key_id else {
         return Ok(Vec::new());
     };
     let Some(key) = api_key::Entity::find_by_id(key_id).one(db).await? else {
         return Ok(Vec::new());
     };
+    // Ownership is the tenant boundary: tags only ever match within the
+    // key owner's sites, so a tag cannot widen access across tenants.
     let sites = site::Entity::find()
         .filter(site::Column::UserId.eq(key.user_id))
         .all(db)
         .await?;
-    Ok(sites.iter().map(|row| row.id).collect())
+
+    let scope_all =
+        agent_row.site_scope != "selected" && agent_row.site_id.is_none();
+    let assigned: std::collections::HashSet<Uuid> =
+        if agent_row.site_scope == "selected" {
+            agent_sites::Entity::find()
+                .filter(agent_sites::Column::AgentId.eq(agent_row.id))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|row| row.site_id)
+                .collect()
+        } else {
+            agent_row.site_id.into_iter().collect()
+        };
+
+    Ok(sites
+        .into_iter()
+        .filter(|row| {
+            let scope_allows = scope_all || assigned.contains(&row.id);
+            site_is_visible(&row.target_tags, &agent_row.tags, scope_allows)
+        })
+        .map(|row| row.id)
+        .collect())
 }
 
 /// Removes ACME issuance material from a bundle an agent must not use to
@@ -123,6 +139,20 @@ pub(crate) fn scope_acme_for_agent(
         if allowed {
             continue;
         }
+        // Clearing ACME from a site that has no PEM leaves the edge with
+        // nothing to present for that hostname: the listener still runs for
+        // the other sites, so the failure is a failed handshake per request
+        // (issue #132). The control plane keeps a generated leaf as the
+        // fallback, so a non-empty PEM here is expected; an empty one means
+        // the bundle cannot complete a handshake and the operator has to know.
+        if ssl.cert_pem.trim().is_empty() {
+            tracing::warn!(
+                agent_id = %agent_id,
+                site_id = %site.id,
+                domain = %site.domain,
+                "agent may not issue this site's certificate and the bundle carries no PEM; handshakes for the site will fail until a certificate is uploaded or an issuer is designated"
+            );
+        }
         ssl.acme_enabled = false;
         ssl.acme_email.clear();
         ssl.acme_challenge_type = 0;
@@ -131,12 +161,22 @@ pub(crate) fn scope_acme_for_agent(
     }
 }
 
+/// Whether an agent understands the compact IP-group bundle
+/// (`SiteConfig.ip_groups` + `RuleBundle.ip_group_keys`).
+pub(crate) fn agent_wants_compact_ip_groups(version: Option<&str>) -> bool {
+    version.is_some_and(|version| {
+        crate::api::capabilities::version_supports(
+            version,
+            crate::api::capabilities::MIN_AGENT_COMPACT_IP_GROUPS,
+        )
+    })
+}
+
 /// Builds the `UpdateSite` payload one agent should receive for a change on
 /// `site_id`: its bound site's bundle, or the full visible bundle for an
 /// unbound agent. `None` when the agent does not serve the site.
 async fn update_payload_for_agent(
     db: &DatabaseConnection,
-    changed_site_config: &SiteConfig,
     agent_row: &agent::Model,
     site_id: Uuid,
 ) -> Result<Option<SiteConfig>, DbErr> {
@@ -144,18 +184,21 @@ async fn update_payload_for_agent(
     if !visible.contains(&site_id) {
         return Ok(None);
     }
-    if agent_row.site_scope != "selected"
+    // Build for this agent's format: the single-site fast path used to clone
+    // the caller's bundle, which cannot carry the per-agent compact decision.
+    let compact = agent_wants_compact_ip_groups(agent_row.version.as_deref());
+    let ids = if agent_row.site_scope != "selected"
         && visible.len() == 1
         && agent_row.site_id == Some(site_id)
     {
-        let mut config = changed_site_config.clone();
-        scope_acme_for_agent(&mut config, agent_row.id, agent_row.acme_issuer);
-        return Ok(Some(config));
-    }
-    // A selected or unbound agent carries every visible site: the payload is
-    // authoritative, so it must list them all or the agent would drop the
-    // sites it does not carry.
-    let mut config = build_site_config(db, Some(&visible)).await?;
+        vec![site_id]
+    } else {
+        // A selected or unbound agent carries every visible site: the payload
+        // is authoritative, so it must list them all or the agent would drop
+        // the sites it does not carry.
+        visible
+    };
+    let mut config = build_site_config(db, Some(&ids), compact).await?;
     scope_acme_for_agent(&mut config, agent_row.id, agent_row.acme_issuer);
     Ok(Some(config))
 }
@@ -188,7 +231,12 @@ pub(crate) async fn repush_agent_config(
         return Ok(false);
     };
     let visible = agent_visible_site_ids(db, &row).await?;
-    let mut config = build_site_config(db, Some(&visible)).await?;
+    let mut config = build_site_config(
+        db,
+        Some(&visible),
+        agent_wants_compact_ip_groups(row.version.as_deref()),
+    )
+    .await?;
     scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
     Ok(registry
         .send_command(&agent_id, update_site_command(config))
@@ -224,7 +272,8 @@ pub(crate) async fn notify_config_changed_for(
 ) {
     // Build the new configuration. If the database is unhappy there is nothing
     // worth sending, so bail out with a warning.
-    let site_config = match build_site_config(db, Some(&[site_id])).await {
+    let site_config = match build_site_config(db, Some(&[site_id]), false).await
+    {
         Ok(config) => config,
         Err(err) => {
             tracing::warn!(%site_id, error = %err, "failed to build site config for push");
@@ -267,14 +316,7 @@ pub(crate) async fn notify_config_changed_for(
 
     let mut delivered = 0usize;
     for row in &agents {
-        let payload = match update_payload_for_agent(
-            db,
-            &site_config,
-            row,
-            site_id,
-        )
-        .await
-        {
+        let payload = match update_payload_for_agent(db, row, site_id).await {
             Ok(payload) => payload,
             Err(err) => {
                 tracing::warn!(
@@ -356,7 +398,9 @@ pub async fn notify_all_config_changed(state: &AppState, actor: Option<&str>) {
         };
     }
     let site_ids: Vec<Uuid> = all_site_ids.into_iter().collect();
-    let config = match build_site_config(&state.db, Some(&site_ids)).await {
+    let config = match build_site_config(&state.db, Some(&site_ids), false)
+        .await
+    {
         Ok(config) => config,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build site config for push");
@@ -393,7 +437,8 @@ pub async fn notify_all_config_changed(state: &AppState, actor: Option<&str>) {
 
     // One bundle per distinct visibility set: unbound agents of one owner all
     // share the same payload, so it is built once.
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
+    let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
+        HashMap::new();
     let mut delivered = 0usize;
     for row in &agents {
         let Some(visible) = visible_per_agent.get(&row.id.to_string()) else {
@@ -436,7 +481,8 @@ pub async fn push_config_to_all(
             return 0;
         },
     };
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
+    let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
+        HashMap::new();
     let mut delivered = 0usize;
     for row in &agents {
         let visible = match agent_visible_site_ids(db, row).await {
@@ -466,7 +512,7 @@ pub async fn notify_tunnel_connectors(
     tunnel_id: Uuid,
     revoked: Option<String>,
 ) -> bool {
-    use pingwaf_proto::control_plane::{
+    use wafred_proto::control_plane::{
         tunnel_connector_command, TunnelConnectorCommand,
         TunnelConnectorRevoked,
     };
@@ -518,23 +564,26 @@ async fn push_visible_bundle(
     registry: &AgentRegistry,
     row: &agent::Model,
     visible: &[Uuid],
-    bundle_cache: &mut HashMap<Vec<Uuid>, SiteConfig>,
+    bundle_cache: &mut HashMap<(Vec<Uuid>, bool), SiteConfig>,
 ) -> bool {
-    let mut payload = match bundle_cache.get(visible) {
+    let compact = agent_wants_compact_ip_groups(row.version.as_deref());
+    let cache_key = (visible.to_vec(), compact);
+    let mut payload = match bundle_cache.get(&cache_key) {
         Some(config) => config.clone(),
         None => {
-            let config = match build_site_config(db, Some(visible)).await {
-                Ok(config) => config,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %row.id,
-                        error = %err,
-                        "failed to build the config payload for an agent"
-                    );
-                    return false;
-                },
-            };
-            bundle_cache.insert(visible.to_vec(), config.clone());
+            let config =
+                match build_site_config(db, Some(visible), compact).await {
+                    Ok(config) => config,
+                    Err(err) => {
+                        tracing::warn!(
+                            agent_id = %row.id,
+                            error = %err,
+                            "failed to build the config payload for an agent"
+                        );
+                        return false;
+                    },
+                };
+            bundle_cache.insert(cache_key.clone(), config.clone());
             config
         },
     };
@@ -579,6 +628,50 @@ pub async fn notify_site_deleted(
         tracing::debug!(%site_id, "no agent served the deleted site");
         return;
     }
+    let delivered = push_current_bundles(state, site_id, agent_ids).await;
+    tracing::info!(
+        %site_id,
+        total = agent_ids.len(),
+        delivered,
+        "site removal pushed to agents"
+    );
+}
+
+/// Tells the agents a site used to run on what they serve now, after the
+/// site's `target_tags` changed the set.
+///
+/// [`notify_config_changed`] cannot do this: it addresses the agents that
+/// serve the site *after* the edit, so an agent that just lost the tag match
+/// would keep proxying the site from its cache until an unrelated full push.
+/// `agent_ids` comes from [`agents_serving_site`], taken before the update.
+pub async fn notify_site_retargeted(
+    state: &AppState,
+    site_id: Uuid,
+    agent_ids: &[Uuid],
+) {
+    if agent_ids.is_empty() {
+        tracing::debug!(%site_id, "no agent served the retargeted site");
+        return;
+    }
+    let delivered = push_current_bundles(state, site_id, agent_ids).await;
+    tracing::info!(
+        %site_id,
+        total = agent_ids.len(),
+        delivered,
+        "site retarget pushed to agents"
+    );
+}
+
+/// Re-reads each agent's visibility and pushes its full current bundle.
+///
+/// Shared by the delete and retarget paths: both move sites between agents and
+/// need the *destination* state, not the changed site alone. Bundles are
+/// cached per visible set, so agents serving the same sites share one build.
+async fn push_current_bundles(
+    state: &AppState,
+    site_id: Uuid,
+    agent_ids: &[Uuid],
+) -> usize {
     let agents = match agent::Entity::find()
         .filter(agent::Column::Id.is_in(agent_ids.iter().copied()))
         .all(&state.db)
@@ -586,12 +679,13 @@ pub async fn notify_site_deleted(
     {
         Ok(rows) => rows,
         Err(err) => {
-            tracing::warn!(%site_id, error = %err, "failed to list agents for site removal push");
-            return;
+            tracing::warn!(%site_id, error = %err, "failed to list agents for a bundle push");
+            return 0;
         },
     };
 
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
+    let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
+        HashMap::new();
     let mut delivered = 0usize;
     for row in &agents {
         let visible = match agent_visible_site_ids(&state.db, row).await {
@@ -618,23 +712,17 @@ pub async fn notify_site_deleted(
             delivered += 1;
         }
     }
-
-    tracing::info!(
-        %site_id,
-        total = agents.len(),
-        delivered,
-        "site removal pushed to agents"
-    );
+    delivered
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pingwaf_proto::control_plane::{RuleBundle, SslConfig};
+    use wafred_proto::control_plane::{RuleBundle, SslConfig};
 
     fn bundle(acme: bool) -> SiteConfig {
         SiteConfig {
-            sites: vec![pingwaf_proto::control_plane::Site {
+            sites: vec![wafred_proto::control_plane::Site {
                 id: "site-1".to_string(),
                 rules: Some(RuleBundle {
                     ssl: Some(SslConfig {
@@ -692,6 +780,44 @@ mod tests {
             ssl.acme_dns_config.get("token"),
             Some(&"secret".to_string())
         );
+    }
+
+    /// Issue #132: a consumer agent gets the ACME material stripped from its
+    /// bundle, so a site whose only source was a pending order carries nothing
+    /// the data plane can present — `site_certificate_conf` returns `None`,
+    /// the hostname never enters the SNI table, and every handshake for it
+    /// fails (Cloudflare 525 / `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`).
+    ///
+    /// This pins the contract that makes that unreachable: the generated leaf
+    /// stays in `cert_pem` as the fallback (see `site_cert::Replacement`), so
+    /// stripping ACME never leaves the bundle empty.
+    #[test]
+    fn a_consumer_bundle_still_carries_the_fallback_pem() {
+        let mut config = bundle(false);
+        if let Some(ssl) = config.sites[0]
+            .rules
+            .as_mut()
+            .and_then(|rules| rules.ssl.as_mut())
+        {
+            // The shape a pending ACME order has after the posture fix: the
+            // generated leaf is what serves until issuance completes.
+            ssl.cert_pem = "LEAF".to_string();
+            ssl.key_pem = "LEAFKEY".to_string();
+            ssl.acme_enabled = true;
+            ssl.acme_email = "ops@example.com".to_string();
+        }
+        scope_acme_for_agent(&mut config, Uuid::new_v4(), false);
+        let ssl = config.sites[0]
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.ssl.as_ref())
+            .expect("the test bundle carries TLS material");
+        assert!(!ssl.acme_enabled, "the order must not run on a consumer");
+        assert_eq!(
+            ssl.cert_pem, "LEAF",
+            "the fallback leaf has to survive the ACME strip"
+        );
+        assert_eq!(ssl.key_pem, "LEAFKEY");
     }
 
     #[test]

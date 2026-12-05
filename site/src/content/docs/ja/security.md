@@ -8,20 +8,19 @@ minutes: 8
 
 WAFred は保護対象アプリケーションのリクエスト経路に位置するため、その脆弱性は保護対象サイトの脆弱性と同じ重大度を持ちます。**公開の Issue・ディスカッション・Pull Request では報告せず**、非公開でご連絡ください。
 
-- **GitHub の非公開脆弱性報告（推奨）:** [脆弱性を報告](https://github.com/shuaiZend/WAFred/security/advisories/new)——非公開・追跡可能で、修正までの最短経路です。
+- **GitHub の非公開脆弱性報告（推奨）:** [脆弱性を報告](https://github.com/oyport/wafred/security/advisories/new)——非公開・追跡可能で、修正までの最短経路です。
 - **メール:** `security@waf.red`（2 名以上のメンテナが監視）。PGP 鍵は公開準備中です。指紋がここに掲載されるまでは、まず平文で概要をお送りください。暗号化用の鍵を返信します。
 
-影響を受けるバージョン、実行モード（`all-in-one` / `server` / `agent`）、TLS バックエンド、再現手順、攻撃の前提条件を含め、トークンやパスワードは伏せてください。3 営業日以内に受領確認、修正中は毎週状況を共有し、修正リリース後（または 90 日後のいずれか早い方）に公開調整を行います。詳細は [SECURITY.md](https://github.com/shuaiZend/WAFred/blob/main/SECURITY.md) を参照してください。
+影響を受けるバージョン、実行モード（`all-in-one` / `server` / `agent`）、TLS バックエンド、再現手順、攻撃の前提条件を含め、トークンやパスワードは伏せてください。3 営業日以内に受領確認、修正中は毎週状況を共有し、修正リリース後（または 90 日後のいずれか早い方）に公開調整を行います。詳細は [SECURITY.md](https://github.com/oyport/wafred/blob/main/SECURITY.md) を参照してください。
 
 ## サポート対象バージョン
 
 | バージョン | 状態 | セキュリティ修正 |
 | --- | --- | --- |
-| `0.32.x`（現行リリースライン） | サポート | あり |
-| `0.31.x` | 重大な修正のみ | 依頼ベース・ベストエフォート |
-| `0.30.x` 以前 | サポート終了（EOL） | なし |
+| `1.0.x`（現行 WAFred ライン） | サポート | あり |
+| `1.0.0`–`1.0.4` | 旧版（最新の `1.0.x` へ更新） | 個別バックポートなし |
 
-セキュリティパッチが保証されるのは現行リリースラインのみです。セキュリティ修正はパッチリリースに含まれ、[変更履歴](https://github.com/shuaiZend/WAFred/blob/main/CHANGELOG.md)の `### Security` に記載されます。
+セキュリティパッチが保証されるのは現行リリースラインのみです。セキュリティ修正はパッチリリースに含まれ、[変更履歴](https://github.com/oyport/wafred/blob/main/CHANGELOG.md)の `### Security` に記載されます。
 
 ## 公開前の強化
 
@@ -34,4 +33,4 @@ WAFred は保護対象アプリケーションのリクエスト経路に位置�
 5. **ログ**——アクセスログはリクエスト/レスポンスヘッダ（`Authorization`、`Cookie`、`Set-Cookie` を含む）と最大 8 KiB のボディをそのまま保持し、既定の保持期間は 180 日です。PostgreSQL と Elasticsearch を認証情報ストアとして扱い、保持期間を短縮してください。
 6. **MCP と AI**——MCP の `write` キーは fleet-wide の管理者資格情報です。`read` キーは所有者のサイトのみを参照します。内蔵 AI アシスタントはツール結果（サイト、ログ、WAF イベント、監査エントリ）を設定した外部プロバイダへ送信するため、そのデータがデプロイ外へ出てよい場合にのみ有効化してください。
 
-環境変数・バックアップ手順・ローテーションの注意点を含む完全なチェックリストは [SECURITY.md](https://github.com/shuaiZend/WAFred/blob/main/SECURITY.md#hardening-checklist) と [docs/deployment.md](https://github.com/shuaiZend/WAFred/blob/main/docs/deployment.md) にあります。
+環境変数・バックアップ手順・ローテーションの注意点を含む完全なチェックリストは [SECURITY.md](https://github.com/oyport/wafred/blob/main/SECURITY.md#hardening-checklist) と [docs/deployment.md](https://github.com/oyport/wafred/blob/main/docs/deployment.md) にあります。

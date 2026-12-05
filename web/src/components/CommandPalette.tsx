@@ -20,6 +20,8 @@ import {
   Translate,
   BookOpen,
   Plus,
+  ShieldCheck,
+  SlidersHorizontal,
   type Icon,
 } from '@phosphor-icons/react'
 import { cn } from '@/lib/utils'
@@ -55,6 +57,8 @@ const NAV_PAGES: { to: string; labelKey: string; icon: Icon }[] = [
   { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
   { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
   { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },
+  { to: '/policies/security', labelKey: 'nav.globalSecurityPolicy', icon: ShieldCheck },
+  { to: '/policies/delivery', labelKey: 'nav.globalDeliveryPolicy', icon: SlidersHorizontal },
   { to: '/agents', labelKey: 'nav.agents', icon: Desktop },
   { to: '/notifications', labelKey: 'nav.notifications', icon: Bell },
   { to: '/config-versions', labelKey: 'nav.configVersions', icon: ClockCounterClockwise },
@@ -71,6 +75,10 @@ const NAV_GROUPS: { key: string; tos: string[] }[] = [
   {
     key: 'nav.group.securityAssets',
     tos: ['/sites', '/ip-groups', '/blocked-ips', '/ssl'],
+  },
+  {
+    key: 'nav.group.globalPolicies',
+    tos: ['/policies/security', '/policies/delivery'],
   },
   {
     key: 'nav.group.platform',

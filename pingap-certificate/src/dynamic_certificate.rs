@@ -28,11 +28,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Instant;
 #[cfg(feature = "openssl")]
 use tracing::info;
-#[cfg(feature = "tls-rustls")]
-use tracing::warn;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -40,6 +40,67 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 // - No SNI (Server Name Indication) is provided in TLS handshake
 // - No matching certificate is found for the requested domain
 pub static DEFAULT_SERVER_NAME: &str = "*";
+
+/// How long one unmatched SNI name stays quiet after being reported.
+///
+/// A missing name is not Internet background noise when an operator just
+/// pointed a hostname at this edge: the handshake fails and, at `DEBUG`, there
+/// is nothing to find (issue #132). Reporting each name once per window keeps
+/// the signal while preserving the flood protection the 2026-10-18 audit asked
+/// for.
+const UNMATCHED_SNI_REPORT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+/// Hard ceiling on `WARN` lines per window across every name.
+///
+/// The per-name suppression alone does not bound a scanner cycling through
+/// random names: every new name would be "new" and reported. A global budget
+/// keeps the log at a handful of lines per window — enough to show the
+/// operator's own hostname — and drops the rest back to `DEBUG`.
+const UNMATCHED_SNI_MAX_REPORTS: u32 = 64;
+
+/// Per-window report state: the names already reported and how much of the
+/// global budget is spent.
+#[derive(Debug, Default)]
+struct UnmatchedSniReports {
+    /// Names reported in the current window; at most
+    /// [`UNMATCHED_SNI_MAX_REPORTS`] entries.
+    names: AHashMap<String, ()>,
+    window_start: Option<Instant>,
+    reported: u32,
+}
+
+/// Reports an unmatched SNI at `WARN` at most once per name per window, and at
+/// most [`UNMATCHED_SNI_MAX_REPORTS`] lines per window overall.
+static UNMATCHED_SNI_REPORTS: Mutex<Option<UnmatchedSniReports>> =
+    Mutex::new(None);
+
+/// Whether this handshake should report its unmatched SNI.
+fn should_report_unmatched_sni(sni: &str, now: Instant) -> bool {
+    let mut guard = match UNMATCHED_SNI_REPORTS.lock() {
+        Ok(guard) => guard,
+        // A poisoned lock only costs the suppression, never the handshake.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let reports = guard.get_or_insert_with(UnmatchedSniReports::default);
+    let window_expired = reports.window_start.is_none_or(|start| {
+        now.duration_since(start) >= UNMATCHED_SNI_REPORT_INTERVAL
+    });
+    if window_expired {
+        reports.names.clear();
+        reports.window_start = Some(now);
+        reports.reported = 0;
+    }
+    if reports.reported >= UNMATCHED_SNI_MAX_REPORTS {
+        return false;
+    }
+    if reports.names.contains_key(sni) {
+        return false;
+    }
+    reports.names.insert(sni.to_string(), ());
+    reports.reported = reports.reported.saturating_add(1);
+    true
+}
 
 /// Builds the certificate store (domain -> certificate) from the
 /// configurations, keeping every entry of `previous` whose configuration
@@ -137,6 +198,9 @@ pub struct TlsSettingParams {
     /// PEM bundle of CAs trusted for downstream client certificates. `None`
     /// leaves client certificate verification off.
     pub client_ca_pem: Option<String>,
+    /// Post-quantum key-exchange policy: `prefer` (default), `require` or
+    /// `off`. `None` keeps the backend's default group order.
+    pub pq_mode: Option<String>,
 }
 
 /// The ALPN protocols the listener advertises for a pair of switches.
@@ -208,9 +272,19 @@ impl GlobalCertificate {
         // 3. Fall back to default certificate (DEFAULT_SERVER_NAME)
         // 4. Handle special case for CA certificates (self-signed)
         let Some(d) = self.provider.get(sni) else {
-            // debug, not error: scanners probe random SNI names, and an error
-            // per handshake is a log-flood lever (2026-10-18 audit).
-            debug!(target: LOG_TARGET, sni, "no match certificate");
+            // Reported once per name per window, not once per handshake: the
+            // 2026-10-18 audit demoted this to `DEBUG` because a scanner can
+            // drive unbounded volume, but a hostname the operator just pointed
+            // here then fails silently (issue #132). Suppression keeps both.
+            if should_report_unmatched_sni(sni, Instant::now()) {
+                warn!(
+                    target: LOG_TARGET,
+                    sni,
+                    "no match certificate; TLS handshakes for this server name will fail"
+                );
+            } else {
+                debug!(target: LOG_TARGET, sni, "no match certificate");
+            }
             return None;
         };
         if d.is_ca {
@@ -224,6 +298,38 @@ impl GlobalCertificate {
         }
         d.certificate.clone()
     }
+}
+
+/// The floor the listener must enforce for `params`.
+///
+/// `require` promises PQ-only key exchange, and ML-KEM exists only in TLS 1.3:
+/// a TLS 1.2 client would otherwise complete a classical ECDHE handshake that
+/// the group list never sees, so that mode raises the floor to 1.3 regardless
+/// of the site's min-version setting.
+#[cfg(feature = "openssl")]
+fn effective_min_tls_version(
+    params: &TlsSettingParams,
+) -> Result<Option<pingora::tls::ssl::SslVersion>, Error> {
+    if params.pq_mode.as_deref() == Some("require") {
+        return Ok(Some(pingora::tls::ssl::SslVersion::TLS1_3));
+    }
+    convert_tls_version(&params.tls_min_version)
+}
+
+/// The ceiling the listener must enforce for `params`.
+///
+/// `require` forces TLS 1.3 at both ends: a site that still carries a
+/// `max_tls_version` of 1.2 would otherwise leave the listener with
+/// `min = 1.3, max = 1.2`, which OpenSSL accepts but then fails every
+/// handshake — a site that looks configured but serves nothing.
+#[cfg(feature = "openssl")]
+fn effective_max_tls_version(
+    params: &TlsSettingParams,
+) -> Result<Option<pingora::tls::ssl::SslVersion>, Error> {
+    if params.pq_mode.as_deref() == Some("require") {
+        return Ok(Some(pingora::tls::ssl::SslVersion::TLS1_3));
+    }
+    convert_tls_version(&params.tls_max_version)
 }
 
 #[cfg(feature = "openssl")]
@@ -258,7 +364,8 @@ impl GlobalCertificate {
                 .set_ciphersuites(cipher_suites)
                 .map_err(|e| invalid("set cipher suites", &e))?;
         }
-        if let Some(version) = convert_tls_version(&params.tls_min_version)? {
+        let min_version = effective_min_tls_version(params)?;
+        if let Some(version) = min_version {
             tls_settings
                 .set_min_proto_version(Some(version))
                 .map_err(|e| invalid("set tls min proto version", &e))?;
@@ -268,10 +375,9 @@ impl GlobalCertificate {
                     .clear_options(pingora::tls::ssl::SslOptions::NO_TLSV1_1);
             }
         }
+        let max_version = effective_max_tls_version(params)?;
         tls_settings
-            .set_max_proto_version(convert_tls_version(
-                &params.tls_max_version,
-            )?)
+            .set_max_proto_version(max_version)
             .map_err(|e| invalid("set tls max proto version", &e))?;
 
         if let Some(min_version) = tls_settings.min_proto_version() {
@@ -290,6 +396,29 @@ impl GlobalCertificate {
                 "tls proto"
             );
         }
+        if let Some(mode) = params.pq_mode.as_deref() {
+            match pq_groups(mode) {
+                Ok(Some(groups)) => {
+                    tls_settings
+                        .set_groups_list(groups)
+                        .map_err(|e| invalid("set pq groups", &e))?;
+                },
+                Ok(None) => {
+                    warn!(
+                        target: LOG_TARGET,
+                        name,
+                        "pq_mode=prefer requested but this OpenSSL does not \
+                         support X25519MLKEM768; using the classical group order"
+                    );
+                },
+                Err(message) => {
+                    return Err(Error::Invalid {
+                        category: "new_tls_settings".to_string(),
+                        message: format!("server {name}: {message}"),
+                    });
+                },
+            }
+        }
         if let Some(ca_pem) = params
             .client_ca_pem
             .as_deref()
@@ -300,6 +429,29 @@ impl GlobalCertificate {
         }
 
         Ok(tls_settings)
+    }
+}
+
+/// The TLS 1.3 group list for a post-quantum policy.
+///
+/// `Ok(None)` means "keep the backend's default" (only reachable for
+/// `prefer` on an OpenSSL that lacks ML-KEM); `Err` is a policy the backend
+/// cannot honour (`require` without PQ support) or an invalid value.
+#[cfg(feature = "openssl")]
+fn pq_groups(mode: &str) -> Result<Option<&'static str>, String> {
+    let supported = crate::pq_supported();
+    match mode {
+        "prefer" if !supported => Ok(None),
+        "prefer" => Ok(Some("X25519MLKEM768:X25519:P-256:P-384")),
+        "require" if !supported => Err(
+            "pq_mode=require needs OpenSSL 3.5+ (X25519MLKEM768 is unavailable)"
+                .to_string(),
+        ),
+        "require" => Ok(Some("X25519MLKEM768")),
+        "off" => Ok(Some("X25519:P-256:P-384")),
+        other => {
+            Err(format!("invalid pq_mode '{other}'; expected prefer, require or off"))
+        },
     }
 }
 
@@ -380,6 +532,30 @@ impl GlobalCertificate {
                 );
             }
         }
+        if let Some(mode) = params.pq_mode.as_deref() {
+            match mode {
+                // The provider's default group order is already PQ-first
+                // (aws-lc-rs + prefer-post-quantum).
+                "prefer" => {},
+                "off" | "require" => {
+                    warn!(
+                        target: LOG_TARGET,
+                        name,
+                        mode,
+                        "pq_mode is only configurable with the OpenSSL backend; \
+                         rustls keeps the provider's PQ-first default order"
+                    );
+                },
+                other => {
+                    return Err(Error::Invalid {
+                        category: "new_tls_settings".to_string(),
+                        message: format!(
+                            "server {name}: invalid pq_mode '{other}'; expected prefer, require or off"
+                        ),
+                    });
+                },
+            }
+        }
         if let Some(ca_pem) = params
             .client_ca_pem
             .as_deref()
@@ -453,6 +629,107 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
             certificate.apply(ssl);
         }
     }
+
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &SslRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let group = negotiated_group(ssl)?;
+        let pq = group.contains("MLKEM");
+        // Record the sample here, keyed by the SNI: the request path cannot
+        // supply it when the WAF answers before a location is matched (a
+        // blocked request still had a handshake, and the card must see it).
+        if let Some(sni) = ssl.servername(NameType::HOST_NAME) {
+            pingap_core::record_tls_posture(
+                sni,
+                pingap_core::TlsPostureSample {
+                    tls_version: Some(ssl.version_str().to_string()),
+                    kx_group: Some(group.clone()),
+                    pq: Some(pq),
+                },
+            );
+        }
+        Some(Arc::new(pingap_core::TlsKxInfo {
+            pq,
+            group,
+            source: "negotiated",
+        }))
+    }
+}
+
+/// The TLS 1.3 key-exchange group OpenSSL negotiated for this connection.
+///
+/// `SSL_get_negotiated_group` is a 3.0+ API; a runtime without it cannot
+/// resolve the symbol, which matches the project's OpenSSL 3.x floor.
+#[cfg(feature = "openssl")]
+pub fn negotiated_group(ssl: &SslRef) -> Option<String> {
+    use foreign_types::ForeignTypeRef;
+    use pingora::tls::ssl_sys::{OBJ_nid2sn, SSL};
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+    use std::sync::OnceLock;
+
+    type GroupName = unsafe extern "C" fn(*const SSL) -> *const c_char;
+    type NegotiatedGroup = unsafe extern "C" fn(*const SSL) -> c_int;
+
+    static GROUP_NAME: OnceLock<Option<GroupName>> = OnceLock::new();
+    static NEGOTIATED: OnceLock<Option<NegotiatedGroup>> = OnceLock::new();
+
+    fn symbol(name: &str) -> Option<*mut libc::c_void> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: dlsym only looks the symbol up; RTLD_DEFAULT is the
+        // process-wide handle.
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    // OpenSSL 3.2+ has `SSL_get0_group_name` (the name directly); 3.0/3.1
+    // only have `SSL_get_negotiated_group` (a NID). Resolve both at runtime:
+    // linking either unconditionally breaks a build against an older libssl,
+    // and a runtime without them simply reports no group.
+    let group_name = GROUP_NAME.get_or_init(|| {
+        let ptr = symbol("SSL_get0_group_name")?;
+        // SAFETY: the symbol is the documented OpenSSL function.
+        Some(unsafe {
+            std::mem::transmute::<*mut libc::c_void, GroupName>(ptr)
+        })
+    });
+    if let Some(get_name) = *group_name {
+        // SAFETY: `ssl` is live for the callback; the returned pointer is a
+        // static string owned by OpenSSL.
+        let name = unsafe { get_name(ssl.as_ptr()) };
+        if name.is_null() {
+            return None;
+        }
+        return Some(
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    let negotiated = NEGOTIATED.get_or_init(|| {
+        let ptr = symbol("SSL_get_negotiated_group")?;
+        // SAFETY: the symbol is the documented OpenSSL function.
+        Some(unsafe {
+            std::mem::transmute::<*mut libc::c_void, NegotiatedGroup>(ptr)
+        })
+    });
+    let get = (*negotiated)?;
+    // SAFETY: `ssl` is live for the callback.
+    let nid = unsafe { get(ssl.as_ptr()) };
+    if nid <= 0 {
+        return None;
+    }
+    let name = unsafe { OBJ_nid2sn(nid) };
+    if name.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(feature = "tls-rustls")]
@@ -473,6 +750,129 @@ mod tests {
     use super::*;
     use pingap_config::CertificateConf;
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn pq_groups_follow_the_policy() {
+        assert_eq!(pq_groups("off").unwrap(), Some("X25519:P-256:P-384"));
+        assert!(pq_groups("bogus").is_err());
+        if crate::pq_supported() {
+            assert_eq!(
+                pq_groups("prefer").unwrap(),
+                Some("X25519MLKEM768:X25519:P-256:P-384")
+            );
+            assert_eq!(pq_groups("require").unwrap(), Some("X25519MLKEM768"));
+        } else {
+            // Prefer degrades to the backend default; require is refused
+            // instead of silently handing out a classical handshake.
+            assert_eq!(pq_groups("prefer").unwrap(), None);
+            assert!(pq_groups("require").is_err());
+        }
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn require_raises_the_tls_floor_to_1_3() {
+        use pingora::tls::ssl::SslVersion;
+
+        let mut params = TlsSettingParams {
+            server_name: "example.com".to_string(),
+            enabled_h2: true,
+            http1_enabled: true,
+            cipher_list: None,
+            cipher_suites: None,
+            tls_min_version: Some("tlsv1.2".to_string()),
+            tls_max_version: None,
+            client_ca_pem: None,
+            pq_mode: Some("require".to_string()),
+        };
+        assert_eq!(
+            effective_min_tls_version(&params).expect("valid"),
+            Some(SslVersion::TLS1_3)
+        );
+
+        // prefer/off keep the configured floor.
+        params.pq_mode = Some("prefer".to_string());
+        assert_eq!(
+            effective_min_tls_version(&params).expect("valid"),
+            Some(SslVersion::TLS1_2)
+        );
+        params.pq_mode = None;
+        assert_eq!(
+            effective_min_tls_version(&params).expect("valid"),
+            Some(SslVersion::TLS1_2)
+        );
+
+        // The ceiling moves with the floor: require must never leave the
+        // listener with min 1.3 / max 1.2, which accepts no protocol at all.
+        params.tls_max_version = Some("tlsv1.2".to_string());
+        params.pq_mode = Some("require".to_string());
+        assert_eq!(
+            effective_max_tls_version(&params).expect("valid"),
+            Some(SslVersion::TLS1_3)
+        );
+        params.pq_mode = Some("prefer".to_string());
+        assert_eq!(
+            effective_max_tls_version(&params).expect("valid"),
+            Some(SslVersion::TLS1_2)
+        );
+    }
+
+    /// Issue #132: a hostname that reaches the edge without a certificate used
+    /// to log at `DEBUG` only, so the operator saw a failing handshake and
+    /// nothing in the log. It is now reported at `WARN`, but still bounded: at
+    /// most once per name per window and at most
+    /// [`UNMATCHED_SNI_MAX_REPORTS`] lines per window overall, so a scanner
+    /// cycling through random names cannot flood the log.
+    ///
+    /// One test covers the whole static (test threads run in parallel, and the
+    /// suppression state is global), with a timeline that only moves forward.
+    #[test]
+    fn unmatched_sni_reports_are_deduplicated_and_capped() {
+        let t0 = Instant::now();
+        assert!(should_report_unmatched_sni("issue-132-a.example.com", t0));
+        assert!(
+            !should_report_unmatched_sni(
+                "issue-132-a.example.com",
+                t0 + std::time::Duration::from_secs(1)
+            ),
+            "the second handshake inside the window stays quiet"
+        );
+
+        // A full window later the budget and the seen names reset.
+        let window = t0 + UNMATCHED_SNI_REPORT_INTERVAL;
+        assert!(
+            should_report_unmatched_sni("issue-132-a.example.com", window),
+            "the name is reported again once the window passes"
+        );
+        assert!(
+            should_report_unmatched_sni("issue-132-b.example.com", window),
+            "a different name has its own budget"
+        );
+
+        // Every further name is reported until the global cap is reached.
+        let mut reported = 2;
+        while reported < UNMATCHED_SNI_MAX_REPORTS {
+            assert!(should_report_unmatched_sni(
+                &format!("issue-132-flood-{reported}.example.com"),
+                window
+            ));
+            reported += 1;
+        }
+        assert!(
+            !should_report_unmatched_sni(
+                "issue-132-over-budget.example.com",
+                window
+            ),
+            "the global cap stops a scanner from flooding the log"
+        );
+
+        // The next window has a fresh budget.
+        assert!(should_report_unmatched_sni(
+            "issue-132-next-window.example.com",
+            window + UNMATCHED_SNI_REPORT_INTERVAL
+        ));
+    }
 
     fn get_tls_pem() -> (String, String) {
         // spellchecker:off

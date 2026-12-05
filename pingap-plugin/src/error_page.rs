@@ -48,9 +48,6 @@ use pingap_core::{
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use pingwaf_agent::WafredAgent;
-use pingwaf_agent::cache::CustomErrorPage;
-use pingwaf_challenge::generate_request_id;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -58,6 +55,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 use tera::{Context, Tera};
 use tracing::{debug, warn};
+use wafred_agent::WafredAgent;
+use wafred_agent::cache::CustomErrorPage;
+use wafred_challenge::generate_request_id;
 
 use crate::host_cache::{HostCacheSweep, touch};
 
@@ -929,8 +929,8 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
     mod agent_mode {
         use super::*;
         use crate::waf::tests::install_test_agent;
-        use pingwaf_proto::control_plane as proto;
         use pretty_assertions::assert_eq;
+        use wafred_proto::control_plane as proto;
 
         /// Agent-supplied pages replace responses for their host, take
         /// precedence over the built-in defaults and expose the variables the
@@ -942,6 +942,9 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
+                    upstream_pq_mode: String::new(),
+                    server_header: None,
                     sites: vec![proto::Site {
                         host_bindings: vec![],
                         id: "site-1".to_string(),
@@ -973,6 +976,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,
@@ -1015,6 +1019,9 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
+                    upstream_pq_mode: String::new(),
+                    server_header: None,
                     sites: vec![proto::Site {
                         host_bindings: vec![],
                         id: "site-1".to_string(),
@@ -1041,6 +1048,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trust_last_hop: false,
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
+                        forwarded_headers: 0,
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,

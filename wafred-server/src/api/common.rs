@@ -461,6 +461,49 @@ pub(crate) async fn purge_target_agents(
     Ok(agent::Entity::find().filter(condition).all(db).await?)
 }
 
+/// Maximum number of tags one agent or site may carry.
+pub const MAX_TAGS: usize = 32;
+
+/// Longest single tag.
+pub const MAX_TAG_LEN: usize = 64;
+
+/// Normalises an operator-supplied tag list.
+///
+/// Lowercase, trimmed, deduplicated and bounded. The character set is what a
+/// cluster label needs (`region:hk`, `role:edge`, `tier-1`): a tag is a
+/// selector, not free text, so a typo has to fail loudly instead of silently
+/// never matching a node.
+pub fn normalise_tags(values: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::with_capacity(values.len());
+    for raw in values {
+        let tag = raw.trim().to_ascii_lowercase();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.len() > MAX_TAG_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "invalid tag '{raw}': must be 1-{MAX_TAG_LEN} characters"
+            )));
+        }
+        if !tag.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+        }) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid tag '{raw}': only letters, digits, '-', '_', '.' and ':' are allowed"
+            )));
+        }
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    if out.len() > MAX_TAGS {
+        return Err(ApiError::BadRequest(format!(
+            "too many tags: at most {MAX_TAGS} are allowed"
+        )));
+    }
+    Ok(out)
+}
+
 /// Trims an optional filter string, turning blanks into `None`.
 pub fn non_empty(value: &Option<String>) -> Option<String> {
     value
@@ -630,7 +673,7 @@ pub fn ensure_acme_wildcard_supported(
     Ok(())
 }
 
-/// Validate Route 53 settings before they are stored or sent to agents.
+/// Validate managed DNS provider settings before sending them to agents.
 pub(super) fn validate_acme_dns_provider(
     provider: Option<&str>,
     challenge: Option<&str>,
@@ -645,6 +688,29 @@ pub(super) fn validate_acme_dns_provider(
         return Err(ApiError::BadRequest(
             "managed DNS-01 requires an automated DNS provider".into(),
         ));
+    }
+    if provider == "he" {
+        if challenge != Some(acme_challenge::DNS_01) {
+            return Err(ApiError::BadRequest(
+                "Hurricane Electric requires dns-01".into(),
+            ));
+        }
+        let valid =
+            config
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|map| {
+                    map.len() == 2
+                        && ["username", "password"].iter().all(|key| {
+                            map.get(*key)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|value| !value.trim().is_empty())
+                        })
+                });
+        if !valid {
+            return Err(ApiError::BadRequest(
+                "Hurricane Electric configuration requires username and password".into(),
+            ));
+        }
     }
     if provider != "route53" {
         return Ok(());
@@ -670,6 +736,27 @@ pub(super) fn validate_acme_dns_provider(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hurricane_electric_requires_dns01_and_credentials() {
+    let options = serde_json::json!({"username": "user@example.com", "password": "$ENV:HE_Password"});
+    let dns01 = Some(acme_challenge::DNS_01);
+    assert!(validate_acme_dns_provider(
+        Some("Hurricane-Electric"),
+        dns01,
+        Some(&options)
+    )
+    .is_ok());
+    assert!(
+        validate_acme_dns_provider(Some("he"), None, Some(&options)).is_err()
+    );
+    assert!(validate_acme_dns_provider(Some("he"), dns01, None).is_err());
+    let options = serde_json::json!({"username": "user", "password": "secret", "endpoint": "example.test"});
+    assert!(
+        validate_acme_dns_provider(Some("he"), dns01, Some(&options)).is_err()
+    );
 }
 
 #[cfg(test)]
@@ -767,6 +854,31 @@ pub fn map_domain_conflict(err: DbErr) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tags are selectors: a typo has to be rejected, not silently stored as
+    /// a cluster nobody belongs to.
+    #[test]
+    fn tags_are_normalised_and_validated() {
+        let tags = normalise_tags(&[
+            " Region:HK ".to_string(),
+            "region:hk".to_string(),
+            "".to_string(),
+            "Role_Edge".to_string(),
+        ])
+        .expect("valid tags");
+        assert_eq!(tags, vec!["region:hk", "role_edge"]);
+
+        assert!(normalise_tags(&["bad tag".to_string()]).is_err());
+        assert!(normalise_tags(&["a/b".to_string()]).is_err());
+        assert!(normalise_tags(&["x".repeat(MAX_TAG_LEN + 1)]).is_err());
+        let too_many: Vec<String> =
+            (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
+        assert!(normalise_tags(&too_many).is_err());
+        assert_eq!(
+            normalise_tags(&[]).expect("empty is valid"),
+            Vec::<String>::new()
+        );
+    }
 
     /// The `total_truncated` flag must be absent (not `false`) on exact
     /// counts, so the wire format of every existing list endpoint stays
@@ -940,21 +1052,28 @@ mod tests {
             name: "shop".to_string(),
             domain: "*.example.com".to_string(),
             alternate_domains: Vec::new(),
+            target_tags: Vec::new(),
             status: "active".to_string(),
             plan: "free".to_string(),
             cache_quota_mb: 1024,
             cache_max_file_size_mb: None,
             cache_type_limits_mb: None,
             cache_type_policy: None,
+            image_optimization: None,
+            response_compression_enabled: false,
             trust_proxy_headers: false,
             trusted_header: crate::models::trusted_header::DEFAULT.to_string(),
             trust_last_hop: true,
             failover_policy: "inherit".to_string(),
             trusted_proxy_ranges: Vec::new(),
+            forwarded_headers: "append".to_string(),
             trusted_proxy_group_ids: Vec::new(),
             origin_verify_cert: None,
             downstream_timeout_secs: 60,
             response_replace: None,
+            proxy_trust_inherit_global: false,
+            downstream_timeout_inherit_global: false,
+            cache_type_policy_inherit_global: false,
             created_at: timestamp,
             updated_at: timestamp,
         };

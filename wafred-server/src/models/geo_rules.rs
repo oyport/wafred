@@ -24,6 +24,8 @@ pub struct Model {
     pub path: String,
     #[serde(default = "default_match_type")]
     pub match_type: String,
+    /// When true, geo/ASN rules inherit from `global_policy_defaults`.
+    pub inherit_global: bool,
     pub updated_at: DateTimeUtc,
 }
 

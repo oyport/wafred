@@ -40,11 +40,7 @@ asset/
 icons/
 examples/
 packaging/
-hooks/
 scripts/
-benches/nginx.conf
-benches/pingap.toml
-benches/README.md
 
 # ─── 顶层 Markdown / 配置（构建不需要）─────────────────────────────────────
 CHANGELOG.md
@@ -57,12 +53,9 @@ README.md
 README_zh.md
 Makefile
 bacon.toml
-cliff.toml
 clippy.toml
 typos.toml
-publish.sh
 install.sh
-pingap.service
 wafred.service
 docker-compose.yml
 Dockerfile

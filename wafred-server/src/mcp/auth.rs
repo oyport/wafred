@@ -164,8 +164,7 @@ fn key_principal(
     // owner is an administrator. Everything else is narrowed to the owner's
     // own sites (`is_admin == false` → `visible_site_ids` returns the owned
     // set instead of `None`).
-    let fleet_wide =
-        has_write && owner.role == role::ADMIN && !owner.is_demo;
+    let fleet_wide = has_write && owner.role == role::ADMIN && !owner.is_demo;
     Ok(McpPrincipal {
         subject: owner.id,
         email: owner.email.clone(),

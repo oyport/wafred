@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -33,16 +33,20 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows, SkeletonStat } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { CertWarningsBadge } from '@/components/ssl/CertWarnings'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { sslApi, sslKeys, daysUntilExpiry, expiryTone, groupCertsByRelation } from '@/api/ssl'
+import { agentKeys, agentsApi } from '@/api/agents'
 import { ApiError } from '@/api/client'
 import { MtlsMaterial } from '@/pages/sites/MtlsMaterial'
-import { useCanWrite, useNow } from '@/hooks'
+import { useCanWrite, useNow, useSiteDetail } from '@/hooks'
+import { matchedAgentsForTags, siteDeliveryMode } from '@/lib/tags'
 import { cn } from '@/lib/utils'
 import { formatDate, formatDateTime } from '@/lib/format'
 import {
   TLS_VERSIONS,
+  type Agent,
   type SslCertificate,
   type SslSettings,
 
@@ -73,6 +77,7 @@ interface HttpsDraft {
 interface TlsDraft {
   min_tls_version: string
   max_tls_version: string | null
+  pq_mode: string
   hsts_enabled: boolean
   hsts_max_age: number
   always_use_https: boolean
@@ -101,6 +106,7 @@ const toHttpsDraft = (s: SslSettings): HttpsDraft => ({
 const toTlsDraft = (s: SslSettings): TlsDraft => ({
   min_tls_version: String(s.min_tls_version),
   max_tls_version: s.max_tls_version ? String(s.max_tls_version) : null,
+  pq_mode: String(s.pq_mode ?? 'prefer'),
   hsts_enabled: s.hsts_enabled,
   hsts_max_age: s.hsts_max_age,
   always_use_https: s.always_use_https,
@@ -234,6 +240,13 @@ export function SslPage() {
   const canWrite = useCanWrite()
   const now = useNow(60_000)
   const { siteId = '' } = useParams<{ siteId: string }>()
+  const navigate = useNavigate()
+  const siteQuery = useSiteDetail(siteId)
+  /** Non-empty: the site is delivered by tag, so manual binding is moot. */
+  const targetTags = useMemo(
+    () => siteQuery.data?.site.target_tags ?? [],
+    [siteQuery.data],
+  )
 
   const [drafts, setDrafts] = useState<PostureDrafts | null>(null)
   const [hasClientCa, setHasClientCa] = useState(false)
@@ -270,6 +283,75 @@ export function SslPage() {
     queryKey: sslKeys.settings(siteId),
     queryFn: () => sslApi.getSettings(siteId),
     enabled: Boolean(siteId),
+  })
+
+  // The nodes that serve this site: the site-side view of the agent's site
+  // scope. Binding here writes the same `agent_sites` rows the agent page's
+  // "manage sites" dialog writes, so either direction stays consistent.
+  const agentsQuery = useQuery({
+    queryKey: agentKeys.all,
+    queryFn: () => agentsApi.list({ page_size: 200 }),
+    enabled: Boolean(siteId),
+  })
+  const agents = useMemo(
+    () => agentsQuery.data?.items ?? [],
+    [agentsQuery.data],
+  )
+  // A tag-targeted site follows the tag match alone; otherwise the agent's
+  // own site scope decides. Mirrors `site_is_visible` on the server.
+  const servingAgents = useMemo(
+    () =>
+      siteDeliveryMode(targetTags) === 'tags'
+        ? matchedAgentsForTags(agents, targetTags)
+        : agents.filter(
+            (agent) =>
+              agent.site_scope === 'all' || agent.site_ids.includes(siteId),
+          ),
+    [agents, siteId, targetTags],
+  )
+  const issuerAgents = useMemo(
+    () => servingAgents.filter((agent) => agent.acme_issuer),
+    [servingAgents],
+  )
+
+  const bindAgent = useMutation({
+    mutationFn: ({ agent, bind }: { agent: Agent; bind: boolean }) => {
+      const next = bind
+        ? Array.from(new Set([...agent.site_ids, siteId]))
+        : agent.site_ids.filter((id) => id !== siteId)
+      return agentsApi.updateSites(agent.id, {
+        scope: 'selected',
+        site_ids: next,
+      })
+    },
+    onSuccess: (_data, vars) => {
+      toast.success(
+        vars.bind ? t('pages.ssl.agentBound') : t('pages.ssl.agentUnbound'),
+        vars.agent.display_name ?? vars.agent.hostname,
+      )
+      void queryClient.invalidateQueries({ queryKey: agentKeys.all })
+      void queryClient.invalidateQueries({ queryKey: sslKeys.settings(siteId) })
+    },
+    onError: (e) =>
+      toast.error(
+        t('pages.ssl.agentBindFailed'),
+        e instanceof Error ? e.message : undefined,
+      ),
+  })
+
+  const setIssuer = useMutation({
+    mutationFn: ({ certId, agentId }: { certId: string; agentId: string | null }) =>
+      sslApi.update(siteId, certId, { acme_issuer_agent_id: agentId }),
+    onSuccess: () => {
+      toast.success(t('pages.ssl.issuerSaved'))
+      void queryClient.invalidateQueries({ queryKey: sslKeys.list(siteId) })
+      void queryClient.invalidateQueries({ queryKey: sslKeys.settings(siteId) })
+    },
+    onError: (e) =>
+      toast.error(
+        t('pages.ssl.issuerFailed'),
+        e instanceof Error ? e.message : undefined,
+      ),
   })
 
   const serverSettings = settingsQuery.data
@@ -477,6 +559,7 @@ export function SslPage() {
       payload: {
         min_tls_version,
         max_tls_version,
+        pq_mode: drafts.tls.pq_mode,
         hsts_enabled: drafts.tls.hsts_enabled,
         hsts_max_age: drafts.tls.hsts_max_age,
         always_use_https: drafts.tls.always_use_https,
@@ -702,6 +785,8 @@ export function SslPage() {
           deployment default and each pool's own pin. */}
       <OriginVerifyCard siteId={siteId} canWrite={canWrite} />
 
+      <TlsPostureCard siteId={siteId} />
+
       {/* HTTPS + certificate source — the posture that matters most */}
       <Card className="mb-6">
         <CardHeader
@@ -900,9 +985,27 @@ export function SslPage() {
                       </div>
                     </div>
                     {certs.length === 0 && (
-                      <p className="text-xs leading-relaxed text-fg-subtle">
-                        {t('pages.ssl.emptyDescription')} {t('pages.ssl.issueElsewhereHint')}
-                      </p>
+                      <div className="flex flex-col gap-2">
+                        <p className="text-xs leading-relaxed text-fg-subtle">
+                          {t('pages.ssl.emptyDescription')}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => navigate(`/ssl?site=${siteId}&new=1&mode=acme`)}
+                          >
+                            {t('pages.ssl.applyAcme')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => navigate(`/ssl?site=${siteId}&new=1&mode=manual`)}
+                          >
+                            {t('pages.ssl.uploadCertificate')}
+                          </Button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -922,14 +1025,172 @@ export function SslPage() {
         </CardBody>
       </Card>
 
+      {/* Agents serving this site + the certificate's issuer node. The agent
+          page has the mirror image of this control; both write the same
+          `agent_sites` rows, so a site owner can stay on this page. */}
+      <Card className="mb-6">
+        <CardHeader
+          title={t('pages.ssl.agentsCardTitle')}
+          description={t('pages.ssl.agentsCardHint')}
+        />
+        <CardBody className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <p className="text-[13px] font-medium text-fg">
+              {t('pages.ssl.servingAgents')}
+            </p>
+            {targetTags.length > 0 ? (
+              <div className="flex flex-col gap-1.5 rounded-md border border-line bg-recessed/40 px-3 py-2.5">
+                <p className="text-[13px] text-fg">
+                  {t('pages.ssl.deliveryByTags', {
+                    tags: targetTags.join(', '),
+                    count: servingAgents.length,
+                  })}
+                </p>
+                <Link
+                  to={`/sites/${siteId}/basic`}
+                  className="text-xs font-medium text-link underline underline-offset-2"
+                >
+                  {t('pages.ssl.deliveryByTagsEdit')}
+                </Link>
+              </div>
+            ) : agentsQuery.isPending ? (
+              <SkeletonRows rows={2} columns={2} />
+            ) : agents.length === 0 ? (
+              <p className="text-xs text-fg-subtle">
+                {t('pages.ssl.noAgents')}
+              </p>
+            ) : (
+              <div className="flex flex-col divide-y divide-line rounded-md border border-line">
+                {agents.map((agent) => {
+                  const allSites = agent.site_scope === 'all'
+                  const serves = allSites || agent.site_ids.includes(siteId)
+                  return (
+                    <label
+                      key={agent.id}
+                      className={cn(
+                        'flex items-center gap-3 px-3 py-2',
+                        allSites ? 'cursor-default' : 'cursor-pointer',
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 accent-[var(--color-brand)]"
+                        checked={serves}
+                        disabled={!canWrite || allSites || bindAgent.isPending}
+                        onChange={(e) =>
+                          bindAgent.mutate({
+                            agent,
+                            bind: e.target.checked,
+                          })
+                        }
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] text-fg">
+                          {agent.display_name ?? agent.hostname}
+                        </span>
+                        <span className="block truncate text-xs text-fg-subtle">
+                          {allSites
+                            ? t('pages.ssl.agentAllSites')
+                            : t('pages.ssl.agentSelectedSites')}
+                        </span>
+                      </span>
+                      <Badge
+                        tone={agent.acme_issuer ? 'brand' : 'neutral'}
+                        size="sm"
+                        dot
+                      >
+                        {agent.acme_issuer
+                          ? t('pages.agents.agentRoleIssuer')
+                          : t('pages.agents.agentRoleConsumer')}
+                      </Badge>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+            {!agentsQuery.isPending &&
+              agents.length > 0 &&
+              servingAgents.length === 0 && (
+                <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-fg">
+                  <Warning
+                    weight="duotone"
+                    className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning"
+                  />
+                  {t('pages.ssl.noServingAgents')}
+                </p>
+              )}
+            <p className="text-xs leading-relaxed text-fg-subtle">
+              {t('pages.ssl.agentDnsHint')}
+            </p>
+          </div>
+
+          {currentCert && (currentCert.auto_renew || currentCert.acme_email) && (
+            <Select
+              label={t('pages.ssl.issuerAgent')}
+              hint={t('pages.ssl.issuerAgentHint')}
+              options={[
+                { value: '', label: t('pages.ssl.issuerAgentAuto') },
+                ...issuerAgents
+                  .map((agent) => ({
+                    value: agent.id,
+                    label: agent.display_name ?? agent.hostname,
+                  })),
+              ]}
+              value={currentCert.acme_issuer_agent_id ?? ''}
+              disabled={!canWrite || setIssuer.isPending}
+              onChange={(e) =>
+                setIssuer.mutate({
+                  certId: currentCert.id,
+                  agentId: e.target.value || null,
+                })
+              }
+            />
+          )}
+          {currentCert &&
+            (currentCert.auto_renew || currentCert.acme_email) &&
+            issuerAgents.length === 0 && (
+              <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-fg">
+                <Warning
+                  weight="duotone"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning"
+                />
+                {t('pages.ssl.noIssuerAgents')}
+              </p>
+            )}
+        </CardBody>
+      </Card>
+
       {/* TLS version window + HSTS */}
       {drafts && (
+        <>
+        <PolicySourceBar
+          className="mb-4"
+          inherit={Boolean(settingsQuery.data?.tls_policy_inherit_global)}
+          canWrite={canWrite}
+          loading={savingScope === 'tls'}
+          globalLink="/policies/delivery#tls"
+          note={t('globalPolicies.tls.certScopeNote')}
+          onSwitchToCustom={() =>
+            saveSettings.mutate({
+              scope: 'tls',
+              payload: { tls_policy_inherit_global: false },
+            })
+          }
+          onSwitchToInherit={() =>
+            saveSettings.mutate({
+              scope: 'tls',
+              payload: { tls_policy_inherit_global: true },
+            })
+          }
+        />
+        <div className={cn(settingsQuery.data?.tls_policy_inherit_global && 'pointer-events-none opacity-65')}>
         <Card className="mb-6">
           <CardHeader
             title={t('pages.ssl.settingsTitle')}
             description={t('pages.ssl.settingsHint')}
             action={
-              canWrite && (
+              canWrite &&
+              !settingsQuery.data?.tls_policy_inherit_global && (
                 <Button
                   variant="primary"
                   size="sm"
@@ -967,6 +1228,19 @@ export function SslPage() {
             {drafts.tls.max_tls_version === null && serverMaxVersion && (
               <p className="-mt-3 text-xs text-fg-subtle">{t('pages.ssl.maxVersionSticky')}</p>
             )}
+
+            <Select
+              label={t('pages.ssl.pqMode')}
+              value={drafts.tls.pq_mode}
+              disabled={!canWrite}
+              hint={t('pages.ssl.pqModeHint')}
+              options={[
+                { value: 'prefer', label: t('pages.ssl.pqPrefer') },
+                { value: 'require', label: t('pages.ssl.pqRequire') },
+                { value: 'off', label: t('pages.ssl.pqOff') },
+              ]}
+              onChange={(e) => patchTls({ pq_mode: e.target.value })}
+            />
 
             <Switch
               checked={drafts.tls.hsts_enabled}
@@ -1010,16 +1284,15 @@ export function SslPage() {
             <CardError message={tlsError} />
           </CardBody>
         </Card>
-      )}
 
       {/* HTTP protocol switches — HTTP/1.1 vs HTTP/2 */}
-      {drafts && (
         <Card className="mb-6">
           <CardHeader
             title={t('pages.ssl.protocolsTitle')}
             description={t('pages.ssl.protocolsHint')}
             action={
-              canWrite && (
+              canWrite &&
+              !settingsQuery.data?.tls_policy_inherit_global && (
                 <Button
                   variant="primary"
                   size="sm"
@@ -1063,6 +1336,8 @@ export function SslPage() {
             )}
           </CardBody>
         </Card>
+        </div>
+        </>
       )}
 
       {/* Mutual TLS */}
@@ -1211,9 +1486,12 @@ export function SslPage() {
                 onRowClick={(c) => setDetails(c)}
               />
             )}
-            <div className="flex items-center gap-2 border-t border-line px-5 py-3 text-xs text-fg-subtle">
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3 text-xs text-fg-subtle">
               <Info weight="duotone" className="h-4 w-4 shrink-0" />
               <span>{t('pages.ssl.issueElsewhereHint')}</span>
+              <Link to="/ssl" className="font-medium text-link underline underline-offset-2">
+                {t('pages.ssl.viewAllCertificates')}
+              </Link>
             </div>
           </CardBody>
         </Card>
@@ -1461,3 +1739,77 @@ function Detail({
 }
 
 export default SslPage
+
+/* ── TLS posture summary: the six facts the PQ feature exposes ── */
+
+function TlsPostureCard({ siteId }: { siteId: string }) {
+  const { t } = useTranslation()
+  const query = useQuery({
+    queryKey: sslKeys.posture(siteId),
+    queryFn: () => sitesApi.getSsl(siteId),
+    enabled: Boolean(siteId),
+  })
+  const ssl = query.data
+  if (!ssl) return null
+
+  const pq =
+    ssl.downstream_pq === 'hybrid'
+      ? t('pages.ssl.pqHybrid')
+      : ssl.downstream_pq === 'unavailable'
+        ? t('pages.ssl.pqUnavailable')
+        : t('pages.ssl.pqClassical')
+  const backend = ssl.openssl_version
+    ? `OpenSSL ${ssl.openssl_version}`
+    : ssl.tls_backend
+  const cert =
+    [ssl.cert_key_type, ssl.cert_signature_algorithm]
+      .filter(Boolean)
+      .join(' / ') || t('pages.ssl.postureUnknown')
+  const upstream =
+    ssl.upstream_pq === null
+      ? t('pages.ssl.postureUnknown')
+      : ssl.upstream_pq
+        ? t('pages.ssl.postureYes')
+        : t('pages.ssl.postureNo')
+
+  const kx =
+    ssl.downstream_kx_source === 'negotiated'
+      ? ssl.downstream_kx_group
+      : `${ssl.downstream_kx_group} (${t('pages.ssl.postureConfigured')})`
+  const rows: Array<[string, string]> = [
+    [
+      t('pages.ssl.postureProtocol'),
+      ssl.negotiated_tls_version
+        ? `${ssl.negotiated_tls_version} (${ssl.min_tls_version} – ${
+            ssl.max_tls_version ?? t('pages.ssl.postureNoUpperBound')
+          })`
+        : `${ssl.min_tls_version} – ${
+            ssl.max_tls_version ?? t('pages.ssl.postureNoUpperBound')
+          }`,
+    ],
+    [t('pages.ssl.postureKx'), kx],
+    [t('pages.ssl.posturePq'), pq],
+    [t('pages.ssl.postureCert'), cert],
+    [t('pages.ssl.postureBackend'), backend],
+    [t('pages.ssl.postureUpstreamPq'), upstream],
+  ]
+
+  return (
+    <Card className="mb-6">
+      <CardHeader
+        title={t('pages.ssl.postureTitle')}
+        description={t('pages.ssl.postureDescription')}
+      />
+      <CardBody>
+        <dl className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
+          {rows.map(([label, value]) => (
+            <div key={label} className="flex items-baseline justify-between gap-4 border-b border-line/60 pb-2">
+              <dt className="text-xs text-fg-subtle">{label}</dt>
+              <dd className="pw-mono text-right text-[13px] text-fg">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      </CardBody>
+    </Card>
+  )
+}

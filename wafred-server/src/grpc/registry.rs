@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use pingwaf_proto::control_plane::{server_command::Payload, ServerCommand};
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
+use wafred_proto::control_plane::{server_command::Payload, ServerCommand};
 
 /// Buffer depth of the per-agent command channel.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -360,6 +360,22 @@ impl AgentRegistry {
         inner.config.insert(agent_id, ConfigSync::default());
     }
 
+    /// The configuration hash last issued to the agent, when this process has
+    /// issued one.
+    ///
+    /// The console compares it with the hash the agent reports in its
+    /// heartbeat: a mismatch means the pushed bundle was never applied (a
+    /// decode failure, a crashed reload, ...), which is otherwise only
+    /// visible in the agent's own log.
+    pub async fn config_target(&self, agent_id: Uuid) -> Option<String> {
+        self.inner
+            .read()
+            .await
+            .config
+            .get(&agent_id)
+            .and_then(|sync| sync.target.clone())
+    }
+
     /// Records the hash of the configuration handed out at registration.
     /// A push issued since [`Self::begin_registration`] is newer and keeps
     /// its place as the target.
@@ -571,14 +587,14 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pingwaf_proto::control_plane::RestartAgentCommand;
+    use wafred_proto::control_plane::RestartAgentCommand;
 
     fn restart(reason: &str) -> ServerCommand {
         ServerCommand {
             command_id: Uuid::new_v4().to_string(),
             r#type: 7, // COMMAND_RESTART_AGENT
             issued_at: None,
-            payload: Some(pingwaf_proto::control_plane::server_command::Payload::RestartAgent(
+            payload: Some(wafred_proto::control_plane::server_command::Payload::RestartAgent(
                 RestartAgentCommand {
                     reason: reason.to_string(),
                     graceful: true,
@@ -629,13 +645,14 @@ mod tests {
     }
 
     fn update_site(hash: &str) -> ServerCommand {
-        use pingwaf_proto::control_plane::{SiteConfig, UpdateSiteCommand};
+        use wafred_proto::control_plane::{SiteConfig, UpdateSiteCommand};
         ServerCommand {
             command_id: Uuid::new_v4().to_string(),
             r#type: 2, // COMMAND_UPDATE_SITE
             issued_at: None,
             payload: Some(Payload::UpdateSite(UpdateSiteCommand {
                 site_config: Some(SiteConfig {
+                    server_header: None,
                     config_hash: hash.to_string(),
                     ..Default::default()
                 }),

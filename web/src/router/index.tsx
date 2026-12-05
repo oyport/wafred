@@ -22,6 +22,7 @@ import { AccountPage } from '@/pages/AccountPage'
 import { ProfilePage } from '@/pages/ProfilePage'
 import { SystemPage } from '@/pages/SystemPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
+import { RouteErrorPage } from '@/pages/RouteErrorPage'
 import { BotPage as BotProtectionPage } from '@/pages/sites/BotPage'
 import {
   ProtectionPage,
@@ -37,6 +38,8 @@ import { TrafficPage } from '@/pages/sites/TrafficPage'
 import { ConfigVersionsPage } from '@/pages/ConfigVersionsPage'
 import { GlobalSslPage } from '@/pages/GlobalSslPage'
 import { GlobalTrafficPage } from '@/pages/GlobalTrafficPage'
+import { GlobalSecurityPolicyPage } from '@/pages/GlobalSecurityPolicyPage'
+import { GlobalDeliveryPolicyPage } from '@/pages/GlobalDeliveryPolicyPage'
 import { IpGroupsPage } from '@/pages/IpGroupsPage'
 import { BlockedIpsPage } from '@/pages/BlockedIpsPage'
 import { RewritePage } from '@/pages/sites/RewritePage'
@@ -68,6 +71,9 @@ export const router = createBrowserRouter([
   {
     path: '/login',
     element: <LoginPage />,
+    // A render error shows the recoverable console error page instead of
+    // React Router's developer screen (issue #135).
+    errorElement: <RouteErrorPage />,
   },
   {
     path: '/',
@@ -76,6 +82,7 @@ export const router = createBrowserRouter([
         <AppLayout />
       </RequireAuth>
     ),
+    errorElement: <RouteErrorPage />,
     children: [
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: <DashboardPage /> },
@@ -130,6 +137,9 @@ export const router = createBrowserRouter([
       { path: 'lifecycle', element: <RequireAdmin><LifecyclePage /></RequireAdmin> },
       { path: 'config-versions', element: <RequireAdmin><ConfigVersionsPage /></RequireAdmin> },
       // Global surfaces. The per-site counterparts live under `/sites/:siteId`.
+      { path: 'policies', element: <Navigate to="/policies/security" replace /> },
+      { path: 'policies/security', element: <GlobalSecurityPolicyPage /> },
+      { path: 'policies/delivery', element: <GlobalDeliveryPolicyPage /> },
       { path: 'ssl', element: <GlobalSslPage /> },
       { path: 'traffic', element: <GlobalTrafficPage /> },
       { path: 'account', element: <AccountPage /> },

@@ -52,6 +52,11 @@ pub mod sites {
         /// Extra hostnames served by the same site, each with the same
         /// routing, WAF and cache configuration as `domain`.
         pub alternate_domains: Vec<String>,
+        /// Clusters (agent tags) this site is delivered to. Empty keeps the
+        /// legacy behaviour (the agent's own site scope decides); non-empty
+        /// makes the tag match authoritative, so the site's rules, TLS posture
+        /// and certificate follow every agent carrying one of these tags.
+        pub target_tags: Vec<String>,
         pub status: String,
         pub plan: String,
         /// Disk budget, in MiB, the agents may use for this site's cache.
@@ -68,6 +73,11 @@ pub mod sites {
         /// Extension-based cache type policy (five content families with
         /// toggle, TTLs and extension lists). `None` when unconfigured.
         pub cache_type_policy: Option<Json>,
+        /// Per-site image optimization policy (`image_optim` plugin): the
+        /// switch, output formats and encoder qualities. `None` = never
+        /// configured; an object with `enabled = false` is a deliberate off.
+        pub image_optimization: Option<Json>,
+        pub response_compression_enabled: bool,
         /// The site sits behind a CDN / reverse proxy: security features key
         /// on the forwarded-header client IP, not the direct TCP peer.
         pub trust_proxy_headers: bool,
@@ -84,6 +94,11 @@ pub mod sites {
         /// IP. Only connections from these peers read the forwarded header;
         /// an empty list trusts nothing.
         pub trusted_proxy_ranges: Vec<String>,
+        /// How client-identity headers are forwarded to the origin:
+        /// `append` (trusted chain + peer), `replace` (resolved client IP
+        /// only) or `off` (remove them). Empty on rows written before the
+        /// column existed; the API treats it as `append`.
+        pub forwarded_headers: String,
         /// IP groups whose ranges are merged into `trusted_proxy_ranges`
         /// when the agent configuration is built. Lets operators track
         /// vendor-published proxy networks (e.g. the built-in Cloudflare
@@ -103,6 +118,12 @@ pub mod sites {
         /// leaves every response untouched.
         #[sea_orm(column_type = "JsonBinary")]
         pub response_replace: Option<Json>,
+        /// When true, trusted-proxy settings inherit from `global_policy_defaults`.
+        pub proxy_trust_inherit_global: bool,
+        /// When true, `downstream_timeout_secs` inherits from `global_policy_defaults`.
+        pub downstream_timeout_inherit_global: bool,
+        /// When true, `cache_type_policy` inherits from `global_policy_defaults`.
+        pub cache_type_policy_inherit_global: bool,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -228,6 +249,16 @@ pub mod site_upstream_pools {
         /// Tunnel connector that reaches this pool's origins. `None` keeps
         /// them direct: the edge dials the address itself.
         pub tunnel_id: Option<Uuid>,
+        /// Upstream post-quantum policy: `inherit` (default, follows the
+        /// deployment setting), `prefer`, `require` or `off`.
+        pub pq_mode: String,
+        /// Latest origin TLS probe: negotiated key-exchange group.
+        pub last_kx_group: Option<String>,
+        /// Latest origin TLS probe: whether the origin negotiated a hybrid
+        /// PQ group.
+        pub last_pq: Option<bool>,
+        /// When the latest origin TLS probe ran.
+        pub last_probed_at: Option<DateTimeUtc>,
         pub is_default: bool,
         pub created_at: DateTimeUtc,
     }
@@ -343,6 +374,19 @@ pub mod site_ssl {
         /// Whether the site answers HTTP/2 requests. Both switches cannot be
         /// off at once; the API rejects that combination.
         pub http2_enabled: bool,
+        /// Downstream post-quantum key-exchange policy: `prefer`, `require` or `off`.
+        pub pq_mode: String,
+        /// Negotiated TLS version and key-exchange group from the latest agent sample.
+        pub last_tls_version: Option<String>,
+        pub last_kx_group: Option<String>,
+        pub last_pq: Option<bool>,
+        pub last_posture_at: Option<DateTimeUtc>,
+        /// TLS backend and PQ capability of the agent serving this site.
+        pub last_tls_backend: Option<String>,
+        pub last_pq_available: Option<bool>,
+        /// When true, TLS protocol version, HSTS, HTTPS redirect, and HTTP/1.1 &
+        /// HTTP/2 switches inherit from `global_policy_defaults`.
+        pub tls_policy_inherit_global: bool,
         pub created_at: DateTimeUtc,
     }
 
@@ -359,6 +403,34 @@ pub mod acme_challenge {
 
     pub fn is_valid(challenge: &str) -> bool {
         matches!(challenge, HTTP_01 | DNS_01)
+    }
+}
+
+/// Post-quantum key-exchange policies accepted in `site_ssl.pq_mode`.
+pub mod pq_mode {
+    pub const PREFER: &str = "prefer";
+    pub const REQUIRE: &str = "require";
+    pub const OFF: &str = "off";
+
+    pub const ALL: [&str; 3] = [PREFER, REQUIRE, OFF];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value)
+    }
+}
+
+/// Post-quantum policies accepted in `site_upstream_pools.pq_mode`.
+pub mod upstream_pq_mode {
+    /// Follow the deployment-wide setting.
+    pub const INHERIT: &str = "inherit";
+    pub const PREFER: &str = "prefer";
+    pub const REQUIRE: &str = "require";
+    pub const OFF: &str = "off";
+
+    pub const ALL: [&str; 4] = [INHERIT, PREFER, REQUIRE, OFF];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value)
     }
 }
 

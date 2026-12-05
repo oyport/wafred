@@ -38,6 +38,8 @@ pub struct Model {
     /// is read as "use the default" so an out-of-band row cannot disable the
     /// bound altogether.
     pub body_stage_timeout_secs: i32,
+    /// When true, WAF posture inherits from `global_policy_defaults`.
+    pub inherit_global: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

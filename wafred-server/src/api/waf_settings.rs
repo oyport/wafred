@@ -18,13 +18,13 @@ use crate::grpc::notify_config_changed;
 use crate::models::waf_settings;
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
-/// with `CategorySet::parse_name` in `pingwaf-waf`.
+/// with `CategorySet::parse_name` in `wafred-waf`.
 pub const CATEGORIES: [&str; 9] = [
     "sqli", "xss", "rce", "lfi", "ssrf", "deser", "crlf", "xxe", "ssti",
 ];
 
 /// Backend stacks a site can downgrade to monitor-only. Must stay in sync
-/// with `StackSet::parse_name` in `pingwaf-waf`.
+/// with `StackSet::parse_name` in `wafred-waf`.
 pub const STACKS: [&str; 4] = ["java", "php", "python", "node"];
 
 /// Default (and maximum) number of seconds the data plane may withhold a
@@ -67,9 +67,9 @@ pub fn validate_body_stage_timeout_secs(raw: i32) -> Result<i32, ApiError> {
 }
 
 /// Built-in managed rules a site can downgrade to monitor-only, by id.
-/// Mirrors `pingwaf_waf::MANAGED_RULE_IDS` (whitelisted through the crate so
+/// Mirrors `wafred_waf::MANAGED_RULE_IDS` (whitelisted through the crate so
 /// a new managed rule cannot be configured before the engine knows it).
-pub const MANAGED_RULES: [&str; 15] = pingwaf_waf::MANAGED_RULE_IDS;
+pub const MANAGED_RULES: [&str; 15] = wafred_waf::MANAGED_RULE_IDS;
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateWafSettingsRequest {
@@ -92,6 +92,10 @@ pub struct UpdateWafSettingsRequest {
     /// request.
     #[serde(default)]
     pub body_stage_timeout_secs: Option<i32>,
+    /// When `true`, this site follows global WAF defaults; when `false`, uses
+    /// per-site custom settings.
+    #[serde(default)]
+    pub inherit_global: Option<bool>,
 }
 
 /// Dashboard-facing view of a `waf_settings` row.
@@ -113,6 +117,7 @@ pub struct WafSettingsResponse {
     /// Seconds the data plane may withhold a request body while inspecting
     /// it (1-30). Defaults to 30.
     pub body_stage_timeout_secs: i32,
+    pub inherit_global: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -130,6 +135,7 @@ impl From<waf_settings::Model> for WafSettingsResponse {
             body_stage_timeout_secs: clamp_body_stage_timeout_secs(
                 row.body_stage_timeout_secs,
             ),
+            inherit_global: row.inherit_global,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -169,7 +175,7 @@ pub fn routes() -> Router<AppState> {
 /// matches them, and the `strict_only` flag tells the dashboard.
 async fn list_managed_rules(_current: AuthUser) -> Json<Vec<ManagedRuleEntry>> {
     Json(
-        pingwaf_waf::managed_rule_catalogue(pingwaf_waf::WafLevel::Strict)
+        wafred_waf::managed_rule_catalogue(wafred_waf::WafLevel::Strict)
             .into_iter()
             .map(|rule| ManagedRuleEntry {
                 id: rule.id,
@@ -195,7 +201,11 @@ async fn get_waf_settings(
     load_site_read(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    Ok(Json(row.into()))
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let resolved =
+        crate::api::global_policies::resolve_waf(Some(row), &globals)
+            .ok_or_else(|| ApiError::Internal("waf settings missing".into()))?;
+    Ok(Json(resolved.into()))
 }
 
 /// `PUT /api/v1/sites/{site_id}/waf/settings`
@@ -211,7 +221,30 @@ async fn update_waf_settings(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
+    let was_inherit = row.inherit_global;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let has_field_edit = payload.waf_enabled.is_some()
+        || payload.mode.is_some()
+        || payload.paranoia_level.is_some()
+        || payload.advanced_mode.is_some()
+        || payload.monitor_categories.is_some()
+        || payload.monitor_stacks.is_some()
+        || payload.monitor_managed_rules.is_some()
+        || payload.body_stage_timeout_secs.is_some();
+    let target_inherit = match payload.inherit_global {
+        Some(flag) => flag,
+        None if has_field_edit => false,
+        None => was_inherit,
+    };
+
     let mut active: waf_settings::ActiveModel = row.into();
+    if was_inherit && !target_inherit {
+        crate::api::global_policies::apply_waf_defaults_to_active(
+            &mut active,
+            &globals.parsed_waf(),
+        );
+    }
+    active.inherit_global = Set(target_inherit);
 
     if let Some(waf_enabled) = payload.waf_enabled {
         active.waf_enabled = Set(waf_enabled);
@@ -261,7 +294,10 @@ async fn update_waf_settings(
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(updated.into()))
+    let resolved =
+        crate::api::global_policies::resolve_waf(Some(updated), &globals)
+            .ok_or_else(|| ApiError::Internal("waf settings missing".into()))?;
+    Ok(Json(resolved.into()))
 }
 
 /* ── Effective posture ────────────────────────────────────────────── */
@@ -325,10 +361,14 @@ async fn get_waf_posture(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let settings = waf_settings::Entity::find()
-        .filter(waf_settings::Column::SiteId.eq(id))
-        .one(&state.db)
-        .await?;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let settings = crate::api::global_policies::resolve_waf(
+        waf_settings::Entity::find()
+            .filter(waf_settings::Column::SiteId.eq(id))
+            .one(&state.db)
+            .await?,
+        &globals,
+    );
     let engine_on = settings.as_ref().map(|s| s.waf_enabled).unwrap_or(true);
 
     let active_rules = rule::Entity::find()
@@ -372,20 +412,26 @@ async fn get_waf_posture(
         .map(|strongest| strongest.to_string())
         .unwrap_or_else(|| "off".to_string());
 
-    let bot = bot_protection::Entity::find()
-        .filter(bot_protection::Column::SiteId.eq(id))
-        .one(&state.db)
-        .await?
-        .filter(|row| row.enabled)
-        .map(|row| row.action)
-        .unwrap_or_else(|| "off".to_string());
+    let bot = crate::api::global_policies::resolve_bot(
+        bot_protection::Entity::find()
+            .filter(bot_protection::Column::SiteId.eq(id))
+            .one(&state.db)
+            .await?,
+        &globals,
+    )
+    .filter(|row| row.enabled)
+    .map(|row| row.action)
+    .unwrap_or_else(|| "off".to_string());
 
-    let under_attack = challenge_settings::Entity::find()
-        .filter(challenge_settings::Column::SiteId.eq(id))
-        .one(&state.db)
-        .await?
-        .filter(|row| row.enabled)
-        .is_some_and(|row| row.under_attack_mode);
+    let under_attack = crate::api::global_policies::resolve_challenge(
+        challenge_settings::Entity::find()
+            .filter(challenge_settings::Column::SiteId.eq(id))
+            .one(&state.db)
+            .await?,
+        &globals,
+    )
+    .filter(|row| row.enabled)
+    .is_some_and(|row| row.under_attack_mode);
 
     // A missing global row means observation mode was never switched on.
     let observation_mode = defense_settings::Entity::find_by_id(1)
@@ -436,7 +482,7 @@ async fn get_waf_posture(
 /// spells the whole enum out (and names the `block`/`enforce` confusion
 /// explicitly) because the old one-word rejection sent operators guessing
 /// which of the three words the API wanted.
-fn normalise_mode(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn normalise_mode(raw: &str) -> Result<String, ApiError> {
     use crate::models::mode;
     let value = raw.trim().to_ascii_lowercase();
     if !mode::is_valid(&value) {
@@ -459,7 +505,7 @@ fn normalise_mode(raw: &str) -> Result<String, ApiError> {
 }
 
 /// Trims, lowercases, de-duplicates and whitelist-checks a monitor list.
-fn normalise_list(
+pub(crate) fn normalise_list(
     raw: &[String],
     allowed: &[&str],
     field: &str,
@@ -485,7 +531,7 @@ fn normalise_list(
 
 /// Trims, de-duplicates and whitelist-checks a managed-rule id list. Unlike
 /// category/stack names, ids keep their case (`WAFRED-1010`).
-fn normalise_rule_ids(
+pub(crate) fn normalise_rule_ids(
     raw: &[String],
     field: &str,
 ) -> Result<Vec<String>, ApiError> {
@@ -565,6 +611,7 @@ async fn find_or_create(
         monitor_stacks: Set(Vec::new()),
         monitor_managed_rules: Set(Vec::new()),
         body_stage_timeout_secs: Set(DEFAULT_BODY_STAGE_TIMEOUT_SECS),
+        inherit_global: Set(false),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -657,6 +704,7 @@ mod tests {
             monitor_stacks: Vec::new(),
             monitor_managed_rules: Vec::new(),
             body_stage_timeout_secs: secs,
+            inherit_global: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -752,13 +800,13 @@ mod tests {
         // accepted by the API is never silently ignored by the data plane.
         for name in CATEGORIES {
             assert!(
-                pingwaf_waf::CategorySet::parse_name(name).is_some(),
+                wafred_waf::CategorySet::parse_name(name).is_some(),
                 "{name} not parseable by CategorySet"
             );
         }
         for name in STACKS {
             assert!(
-                pingwaf_waf::StackSet::parse_name(name).is_some(),
+                wafred_waf::StackSet::parse_name(name).is_some(),
                 "{name} not parseable by StackSet"
             );
         }

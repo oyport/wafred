@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+## [WAFred 1.0.8] - 2026-12-05
+
+### Added
+
+- Synced product fixes and features through PingWAF `v0.33.27`: named IP-group
+  expressions, agent tags and scoped site delivery, deployment and per-site
+  TLS post-quantum settings with live posture reporting, forwarded-header
+  controls, route error pages, Telegram notifications, response compression,
+  image optimization and Hurricane Electric DNS-01.
+- Added site-level response compression and image optimization controls while
+  retaining WAFred's existing Rainbow DNS provider and policy inheritance.
+
+### Fixed
+
+- Applied upstream TLS posture, ACME zone selection, large IP-group editor,
+  compression stream handling, agent enrollment and protocol-size fixes.
+- Kept WAFred's schema history append-only by assigning the upstream migrations
+  new identifiers `114`–`125`; restored WAFred package, command, path, header,
+  environment, and installer naming where upstream used PingWAF identifiers.
+
+## [WAFred 1.0.7] - 2026-11-28
+
+### Fixed
+
+- Run the Rust formatter across the WAFred crate-name migration so import
+  ordering and formatted expressions pass the stable-toolchain CI check.
+
+## [WAFred 1.0.6] - 2026-11-28
+
+### Changed
+
+- Complete the WAFred naming migration for project-owned Rust crates, tunnel
+  and visitor routes, challenge cookies, mitigation headers, metrics and log
+  targets. Old PingWAF runtime names are absent from active identifiers;
+  references remain in migration guidance, source attribution, historical
+  release/benchmark records and retained copyright notices.
+- Correct agent installation and service documentation to use the WAFred
+  binary and systemd unit names.
+
 ## [WAFred 1.0.5] - 2026-11-28
 
 ### Security and stability

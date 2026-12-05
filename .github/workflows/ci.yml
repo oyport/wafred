@@ -124,7 +124,7 @@ jobs:
           # matrix legs' differing metadata.
           key: ${{ matrix.toolchain }}
 
-      # pingwaf-server embeds ../web/dist/ at compile time via rust-embed. The
+      # wafred-server embeds ../web/dist/ at compile time via rust-embed. The
       # folder has to exist for the crate to build; the `web` job below verifies
       # the real bundle, so an empty placeholder is enough here.
       - name: Ensure embedded frontend directory exists
@@ -425,14 +425,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # .codebuddy/ holds IDE-session data (plans, agent prompts, rules) and is
+      # .codebuddy/ holds IDE-session data; .agent-teams/ holds AgentTeams
+      # session state (rosters, mailboxes, host addresses, deployment commands);
+      # the top-level results/*.md|*.mjs are internal review notes. All are
       # local-only by design — see .gitignore and scripts/hooks/pre-commit.
-      # Fail loudly if it ever sneaks back into the index.
-      - name: Guard — .codebuddy must not be tracked
+      # Fail loudly if any sneaks back into the index.
+      - name: Guard — local-only trees must not be tracked
         run: |
-          if [ -n "$(git ls-files .codebuddy)" ]; then
-            echo "::error::.codebuddy/ is local-only and must never be committed:"
-            git ls-files .codebuddy
+          # `:(glob)` keeps `*` from crossing `/`: without it the pathspec
+          # would also match the nested benchmark summaries under
+          # results/<version>/, which are tracked on purpose.
+          tracked=$(git ls-files .codebuddy .agent-teams \
+            ':(glob)results/**/*.md' ':(glob)results/**/*.mjs' \
+            | grep -vE '/summary\.md$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::local-only path(s) tracked (.codebuddy/, .agent-teams/, results/*.md|*.mjs):"
+            echo "$tracked"
             exit 1
           fi
 

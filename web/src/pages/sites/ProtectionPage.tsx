@@ -24,6 +24,7 @@ import { Input } from '@/components/ui/Input'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { wafSettingsApi, wafSettingsKeys } from '@/api/wafSettings'
 import { configVersionsApi } from '@/api/configVersions'
 import { ruleKeys, rulesApi } from '@/api/rules'
@@ -229,7 +230,18 @@ export function ProtectionPage() {
 
       {/* ── Engine & detection ──────────────────────────────────────────── */}
       {tab === 'engine' && (
-        <div role="tabpanel" aria-label={tabLabels.engine}>
+        <div role="tabpanel" aria-label={tabLabels.engine} className="flex flex-col gap-5">
+          {settings && (
+            <PolicySourceBar
+              inherit={Boolean(settings.inherit_global)}
+              canWrite={canWrite}
+              loading={updateSettings.isPending}
+              globalLink="/policies/security#waf"
+              onSwitchToCustom={() => updateSettings.mutate({ inherit_global: false })}
+              onSwitchToInherit={() => updateSettings.mutate({ inherit_global: true })}
+            />
+          )}
+          <div className={cn(settings?.inherit_global && 'pointer-events-none opacity-65')}>
           <section className="mb-6">
             <SectionHeading
               title={t('pages.protection.engineTitle')}
@@ -384,6 +396,7 @@ export function ProtectionPage() {
               <ObservationModeCard />
             </div>
           </section>
+          </div>
         </div>
       )}
 
@@ -671,14 +684,46 @@ function EnforcementModeCard() {
         )}
       </div>
       <CardBody className="flex flex-col gap-3">
-        <div className="flex flex-col gap-2">
+        {settingsQuery.data && (
+          <PolicySourceBar
+            inherit={Boolean(settingsQuery.data.inherit_global)}
+            canWrite={canWrite}
+            loading={applyMode.isPending}
+            globalLink="/policies/security#waf"
+            onSwitchToCustom={() =>
+              wafSettingsApi
+                .update(siteId, { inherit_global: false })
+                .then(() => {
+                  void queryClient.invalidateQueries({
+                    queryKey: wafSettingsKeys.settings(siteId),
+                  })
+                  void queryClient.invalidateQueries({
+                    queryKey: wafSettingsKeys.posture(siteId),
+                  })
+                })
+            }
+            onSwitchToInherit={() =>
+              wafSettingsApi
+                .update(siteId, { inherit_global: true })
+                .then(() => {
+                  void queryClient.invalidateQueries({
+                    queryKey: wafSettingsKeys.settings(siteId),
+                  })
+                  void queryClient.invalidateQueries({
+                    queryKey: wafSettingsKeys.posture(siteId),
+                  })
+                })
+            }
+          />
+        )}
+        <div className={cn('flex flex-col gap-2', settingsQuery.data?.inherit_global && 'pointer-events-none opacity-65')}>
           {RULE_MODES.map((m) => {
             const active = mode === m
             return (
               <button
                 key={m}
                 type="button"
-                disabled={!canWrite || applyMode.isPending || loading}
+                disabled={!canWrite || Boolean(settingsQuery.data?.inherit_global) || applyMode.isPending || loading}
                 onClick={() => requestMode(m as RuleMode)}
                 className={cn(
                   'flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-all disabled:cursor-not-allowed disabled:opacity-60',

@@ -253,6 +253,7 @@ pub struct AiCrawlSettingsResponse {
     pub content_signal_ai_train: bool,
     pub content_signal_ai_input: bool,
     pub policies: Vec<AiBotPolicyView>,
+    pub inherit_global: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -282,6 +283,9 @@ pub struct UpdateAiCrawlSettingsRequest {
     /// Replaces the whole override set when present.
     #[serde(default)]
     pub policies: Option<Vec<AiBotPolicyView>>,
+    /// When `true`, AI crawler settings inherit from global defaults.
+    #[serde(default)]
+    pub inherit_global: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,16 +347,31 @@ impl AiCrawlSettings {
     }
 }
 
+/// Loads the site's policy row and its `inherit_global` flag, or defaults when
+/// absent.
+pub async fn load_settings_with_inherit<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+) -> Result<(AiCrawlSettings, bool), ApiError> {
+    let row = settings_model::Entity::find()
+        .filter(settings_model::Column::SiteId.eq(site_id))
+        .one(db)
+        .await?;
+    Ok(match row {
+        Some(model) => {
+            let inherit = model.inherit_global;
+            (AiCrawlSettings::from_model(model), inherit)
+        },
+        None => (AiCrawlSettings::default(), false),
+    })
+}
+
 /// Loads the site's policy row, or the defaults when it has none.
 pub async fn load_settings<C: sea_orm::ConnectionTrait>(
     db: &C,
     site_id: Uuid,
 ) -> Result<AiCrawlSettings, ApiError> {
-    let row = settings_model::Entity::find()
-        .filter(settings_model::Column::SiteId.eq(site_id))
-        .one(db)
-        .await?;
-    Ok(row.map(AiCrawlSettings::from_model).unwrap_or_default())
+    Ok(load_settings_with_inherit(db, site_id).await?.0)
 }
 
 /// Loads the per-family overrides.
@@ -394,8 +413,16 @@ async fn get_settings(
 ) -> Result<Json<AiCrawlSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
-    let settings = load_settings(&state.db, id).await?;
-    let policies = load_policies(&state.db, id).await?;
+    let (raw_settings, inherit_global) =
+        load_settings_with_inherit(&state.db, id).await?;
+    let raw_policies = load_policies(&state.db, id).await?;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let (settings, policies) = crate::api::global_policies::resolve_ai_crawl(
+        raw_settings,
+        raw_policies,
+        inherit_global,
+        &globals,
+    );
     Ok(Json(AiCrawlSettingsResponse {
         enabled: settings.enabled,
         default_action: settings.default_action,
@@ -409,6 +436,7 @@ async fn get_settings(
         content_signal_ai_train: settings.content_signal_ai_train,
         content_signal_ai_input: settings.content_signal_ai_input,
         policies,
+        inherit_global,
     }))
 }
 
@@ -423,7 +451,38 @@ async fn update_settings(
     // Write access and existence in one check; the row itself is not needed.
     load_site_write(&state.db, id, &current).await?;
 
-    let mut next = load_settings(&state.db, id).await?;
+    let (raw_settings, was_inherit) =
+        load_settings_with_inherit(&state.db, id).await?;
+    let raw_policies = load_policies(&state.db, id).await?;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let has_field_edit = payload.enabled.is_some()
+        || payload.default_action.is_some()
+        || payload.robots_mode.is_some()
+        || payload.robots_body.is_some()
+        || payload.llms_mode.is_some()
+        || payload.llms_body.is_some()
+        || payload.llms_include_routes.is_some()
+        || payload.cache_max_age.is_some()
+        || payload.content_signal_search.is_some()
+        || payload.content_signal_ai_train.is_some()
+        || payload.content_signal_ai_input.is_some()
+        || payload.policies.is_some();
+    let target_inherit = match payload.inherit_global {
+        Some(flag) => flag,
+        None if has_field_edit => false,
+        None => was_inherit,
+    };
+
+    let (mut next, base_policies) = if was_inherit && !target_inherit {
+        crate::api::global_policies::resolve_ai_crawl(
+            raw_settings,
+            raw_policies,
+            true,
+            &globals,
+        )
+    } else {
+        (raw_settings, raw_policies)
+    };
     if let Some(value) = payload.enabled {
         next.enabled = value;
     }
@@ -471,26 +530,34 @@ async fn update_settings(
 
     let policies = match payload.policies {
         Some(items) => validate_policies(items)?,
-        None => load_policies(&state.db, id).await?,
+        None => base_policies,
     };
 
-    persist(&state, id, &next, &policies).await?;
+    persist(&state, id, &next, &policies, target_inherit).await?;
     crate::api::sites::touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
+    let (effective, effective_policies) =
+        crate::api::global_policies::resolve_ai_crawl(
+            next,
+            policies,
+            target_inherit,
+            &globals,
+        );
     Ok(Json(AiCrawlSettingsResponse {
-        enabled: next.enabled,
-        default_action: next.default_action,
-        robots_mode: next.robots_mode,
-        robots_body: next.robots_body,
-        llms_mode: next.llms_mode,
-        llms_body: next.llms_body,
-        llms_include_routes: next.llms_include_routes,
-        cache_max_age: next.cache_max_age,
-        content_signal_search: next.content_signal_search,
-        content_signal_ai_train: next.content_signal_ai_train,
-        content_signal_ai_input: next.content_signal_ai_input,
-        policies,
+        enabled: effective.enabled,
+        default_action: effective.default_action,
+        robots_mode: effective.robots_mode,
+        robots_body: effective.robots_body,
+        llms_mode: effective.llms_mode,
+        llms_body: effective.llms_body,
+        llms_include_routes: effective.llms_include_routes,
+        cache_max_age: effective.cache_max_age,
+        content_signal_search: effective.content_signal_search,
+        content_signal_ai_train: effective.content_signal_ai_train,
+        content_signal_ai_input: effective.content_signal_ai_input,
+        policies: effective_policies,
+        inherit_global: target_inherit,
     }))
 }
 
@@ -502,8 +569,16 @@ async fn preview(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let site = load_site_read(&state.db, id, &current).await?;
-    let settings = load_settings(&state.db, id).await?;
-    let policies = load_policies(&state.db, id).await?;
+    let (raw_settings, inherit_global) =
+        load_settings_with_inherit(&state.db, id).await?;
+    let raw_policies = load_policies(&state.db, id).await?;
+    let globals = crate::api::global_policies::load(&state.db).await?;
+    let (settings, policies) = crate::api::global_policies::resolve_ai_crawl(
+        raw_settings,
+        raw_policies,
+        inherit_global,
+        &globals,
+    );
     let routes = crate::models::site_routes::Entity::find()
         .filter(crate::models::site_routes::Column::SiteId.eq(id))
         .all(&state.db)
@@ -555,7 +630,7 @@ fn resolve_preview_file(raw: Option<&str>) -> Result<bool, String> {
 }
 
 /// Validates a file mode.
-fn check_mode(raw: &str, field: &str) -> Result<String, ApiError> {
+pub(crate) fn check_mode(raw: &str, field: &str) -> Result<String, ApiError> {
     if !FILE_MODES.contains(&raw) {
         return Err(ApiError::BadRequest(format!(
             "unknown {field} '{raw}' (allowed: {})",
@@ -567,7 +642,7 @@ fn check_mode(raw: &str, field: &str) -> Result<String, ApiError> {
 
 /// Trims a body to the storage ceiling and strips CR so the file cannot carry
 /// a header injection into the `mock` response.
-fn check_body(raw: &str, field: &str) -> Result<String, ApiError> {
+pub(crate) fn check_body(raw: &str, field: &str) -> Result<String, ApiError> {
     if raw.len() > MAX_FILE_BYTES {
         return Err(ApiError::BadRequest(format!(
             "{field} must be at most {MAX_FILE_BYTES} bytes"
@@ -577,7 +652,7 @@ fn check_body(raw: &str, field: &str) -> Result<String, ApiError> {
 }
 
 /// Validates the override set: known families only, one row per family.
-fn validate_policies(
+pub(crate) fn validate_policies(
     items: Vec<AiBotPolicyView>,
 ) -> Result<Vec<AiBotPolicyView>, ApiError> {
     let mut seen = std::collections::HashSet::new();
@@ -609,12 +684,36 @@ fn validate_policies(
     Ok(out)
 }
 
+/// Replaces the per-family AI bot policies for a single site.
+pub(crate) async fn replace_site_policies<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+    policies: &[AiBotPolicyView],
+) -> Result<(), ApiError> {
+    policy_model::Entity::delete_many()
+        .filter(policy_model::Column::SiteId.eq(site_id))
+        .exec(db)
+        .await?;
+    for item in policies {
+        let active = policy_model::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            site_id: Set(site_id),
+            bot_id: Set(item.bot_id.clone()),
+            action: Set(item.action.clone()),
+            created_at: Set(Utc::now()),
+        };
+        active.insert(db).await?;
+    }
+    Ok(())
+}
+
 /// Upserts the settings row and replaces the override set in one transaction.
 async fn persist(
     state: &AppState,
     site_id: Uuid,
     settings: &AiCrawlSettings,
     policies: &[AiBotPolicyView],
+    inherit_global: bool,
 ) -> Result<(), ApiError> {
     use sea_orm::TransactionTrait;
     let txn = state.db.begin().await?;
@@ -638,6 +737,7 @@ async fn persist(
                 Set(settings.content_signal_ai_train);
             active.content_signal_ai_input =
                 Set(settings.content_signal_ai_input);
+            active.inherit_global = Set(inherit_global);
             active.updated_at = Set(Utc::now());
             active.update(&txn).await?;
         },
@@ -656,6 +756,7 @@ async fn persist(
                 content_signal_search: Set(settings.content_signal_search),
                 content_signal_ai_train: Set(settings.content_signal_ai_train),
                 content_signal_ai_input: Set(settings.content_signal_ai_input),
+                inherit_global: Set(inherit_global),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
             };
@@ -663,23 +764,7 @@ async fn persist(
         },
     }
 
-    // The override set is replaced wholesale: a removed family must stop
-    // being enforced, and an upsert per row cannot express that.
-    policy_model::Entity::delete_many()
-        .filter(policy_model::Column::SiteId.eq(site_id))
-        .exec(&txn)
-        .await?;
-    for item in policies {
-        let active = policy_model::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            site_id: Set(site_id),
-            bot_id: Set(item.bot_id.clone()),
-            action: Set(item.action.clone()),
-            created_at: Set(Utc::now()),
-        };
-        active.insert(&txn).await?;
-    }
-
+    replace_site_policies(&txn, site_id, policies).await?;
     txn.commit().await?;
     Ok(())
 }

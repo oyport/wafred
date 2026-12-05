@@ -206,6 +206,39 @@ message AgentHeartbeat {
 
   // Connector sessions this agent currently holds, for the tunnel page.
   repeated TunnelSessionReport tunnel_sessions = 26;
+
+  // Latest downstream TLS posture observed per site (negotiated TLS version
+  // and key-exchange group). Absent on agents that predate the field.
+  repeated TlsPosture tls_posture = 27;
+
+  // Latest upstream TLS probe per origin pool.
+  repeated UpstreamTlsPosture upstream_tls_posture = 28;
+
+  // TLS backend this agent was built with (`openssl` or `rustls`), and
+  // whether it can negotiate the hybrid PQ group. Empty on older agents:
+  // the control plane keeps its own backend facts.
+  string tls_backend = 29;
+  bool pq_available = 30;
+}
+
+/// The TLS posture an origin probe observed for one pool.
+message UpstreamTlsPosture {
+  string pool_id = 1;
+  /// Negotiated key-exchange group, e.g. `X25519MLKEM768`.
+  string kx_group = 2;
+  /// Whether the group is a hybrid post-quantum one.
+  bool pq = 3;
+}
+
+/// The downstream TLS posture the agent last observed for one site.
+message TlsPosture {
+  string site_id = 1;
+  /// Negotiated TLS version, e.g. `TLSv1.3`.
+  string tls_version = 2;
+  /// Negotiated key-exchange group, e.g. `X25519MLKEM768`.
+  string kx_group = 3;
+  /// Whether the group is a hybrid post-quantum one.
+  bool pq = 4;
 }
 
 // Backend health of one upstream, reported per heartbeat.
@@ -474,6 +507,13 @@ message RuleBundle {
   // the same values so an incremental rule push can also refresh tunnel policy.
   repeated TunnelConfig tunnels = 35;
   TunnelSettings tunnel_settings = 36;
+  // Deployment-wide response Server header policy, repeated in each bundle
+  // so incremental site pushes can refresh the setting.
+  optional ServerHeaderConfig server_header = 37;
+  // Legacy per-bundle IP group snapshots. New agents receive the deduplicated
+  // deployment snapshot in SiteConfig and resolve these stable keys there.
+  repeated IpGroupSnapshot ip_groups = 38;
+  repeated string ip_group_keys = 39;
 }
 
 message PathRestriction {
@@ -629,6 +669,22 @@ message CacheTypePolicy {
   optional CacheTypeCategory html = 5;
 }
 
+// Per-site image optimization, applied by the data plane's `image_optim`
+// plugin. Absent = never configured (responses are left untouched).
+message ImageOptimization {
+  bool enabled = 1;
+  // Output formats the plugin may convert to (`webp`, `avif`). Empty with
+  // `enabled = true` is rejected by the control plane.
+  repeated string formats = 2;
+  uint32 png_quality = 3;
+  uint32 jpeg_quality = 4;
+  uint32 avif_quality = 5;
+  // AVIF encoder speed, 1 (slowest, smallest) to 10 (fastest).
+  uint32 avif_speed = 6;
+  // WebP encoder quality; 100 = lossless.
+  uint32 webp_quality = 7;
+}
+
 // One site's cache limits. Values the site did not set are absent and the
 // consumer falls back: type limit → site cap → global cap.
 message SiteCacheSettings {
@@ -640,6 +696,10 @@ message SiteCacheSettings {
   map<string, uint32> type_max_file_size_mb = 2;
   // Extension-based cache policy; absent when unconfigured.
   optional CacheTypePolicy type_policy = 3;
+  // Image optimization policy; absent when unconfigured.
+  optional ImageOptimization image_optimization = 4;
+  // Enable downstream HTTP response compression for this site.
+  bool response_compression_enabled = 5;
 }
 
 // How one site behaves while the control plane is unreachable and the host
@@ -828,6 +888,11 @@ message RuleOverride {
   bool enabled = 4;
 }
 
+enum RateLimitCountingMode {
+  RATE_LIMIT_COUNT_REQUEST = 0;
+  RATE_LIMIT_COUNT_RESPONSE = 1;
+}
+
 message RateLimitRule {
   string id = 1;
   string name = 2;
@@ -846,6 +911,25 @@ message RateLimitRule {
   // Requests matching this filter are excluded from the rule entirely. Empty
   // means no exception; `expression` remains an inclusion filter.
   string exception_expression = 12;
+
+  // Determines whether requests or matching upstream responses count.
+  RateLimitCountingMode counting_mode = 13;
+
+  // HTTP status codes counted in response mode.
+  repeated uint32 response_status_codes = 14;
+
+  // Response-mode rules deliberately carry enabled=false so
+  // legacy agents cannot interpret them as request-mode rules.
+  // Agents supporting response counting use this flag instead.
+  bool response_enabled = 15;
+
+}
+
+// Snapshot of one enabled, site-applicable named IP group. This is carried
+// once per site RuleBundle and shared by every expression consumer.
+message IpGroupSnapshot {
+  string group_key = 1;
+  repeated string ip_ranges = 2;
 }
 
 enum RateLimitCharacteristics {
@@ -872,6 +956,9 @@ message IpAccessRule {
   // matching `match_type`.
   string path = 7;
   PathMatchType match_type = 8;
+  // Set for a group action: the ranges resolve against
+  // `SiteConfig.ip_groups[group_key]`; `ip_ranges` is empty.
+  string group_key = 9;
 }
 
 enum IpAccessAction {
@@ -893,6 +980,8 @@ message GeoConfig {
   // Empty = the whole site.
   string path = 7;
   PathMatchType match_type = 8;
+  // IPs / CIDRs exempt from the geo + ASN restriction.
+  repeated string exempt_ips = 9;
 }
 
 message CacheRule {
@@ -1047,6 +1136,9 @@ message SslConfig {
   // Agent allowed to issue this certificate (the site_certificates row's
   // acme_issuer_agent_id). Empty keeps the agent-level acme_issuer scope.
   string acme_issuer_agent_id = 23;
+  // Post-quantum key-exchange policy for downstream TLS: `prefer` (default),
+  // `require` or `off`. Empty keeps the backend's default (prefer).
+  string pq_mode = 24;
 }
 
 enum AcmeChallengeType {
@@ -1083,6 +1175,9 @@ message UpstreamConfig {
   // tunnel connector inside the private network instead of by the edge, and
   // the edge reaches it through a loopback bridge.
   string tunnel_id = 14;
+  // Post-quantum key-exchange policy for TLS to the origin: `inherit`
+  // (default, follows the deployment setting), `prefer`, `require` or `off`.
+  string pq_mode = 15;
 }
 
 message UpstreamPeer {
@@ -1149,6 +1244,22 @@ message SiteConfig {
   repeated Site sites = 1;
   google.protobuf.Timestamp updated_at = 2;
   string config_hash = 3;
+  // Also carried at top level so agents with zero sites receive the policy.
+  optional ServerHeaderConfig server_header = 4;
+  // Enabled IP groups used by at least one site in this bundle, deduplicated
+  // by group_key. New agents resolve `RuleBundle.ip_group_keys` against it;
+  // legacy bundles carry the ranges per site instead.
+  repeated IpGroupSnapshot ip_groups = 5;
+  // Deployment-wide upstream PQ policy (`prefer`, `require` or `off`) that
+  // origin pools with `pq_mode = inherit` follow. Empty on older servers:
+  // the agent keeps the backend default.
+  string upstream_pq_mode = 6;
+}
+
+// mode is default, custom, or hidden; value is used only for custom.
+message ServerHeaderConfig {
+  string mode = 1;
+  string value = 2;
 }
 
 message Site {
@@ -1178,12 +1289,22 @@ message Site {
   // hostname. Older agents ignore this field and therefore must not receive
   // custom bindings from a control plane that supports them.
   repeated HostPortBinding host_bindings = 12;
+  // How client-identity headers are forwarded to the origin. 0 is the legacy
+  // unspecified mode; explicit values are append, replace, or off.
+  ForwardedHeadersMode forwarded_headers = 13;
 }
 
 message HostPortBinding {
   string hostname = 1;
   uint32 http_port = 2;
   uint32 https_port = 3;
+}
+
+enum ForwardedHeadersMode {
+  SITE_FORWARDED_HEADERS_UNSPECIFIED = 0;
+  SITE_FORWARDED_HEADERS_APPEND = 1;
+  SITE_FORWARDED_HEADERS_REPLACE = 2;
+  SITE_FORWARDED_HEADERS_OFF = 3;
 }
 
 enum SiteStatusEnum {

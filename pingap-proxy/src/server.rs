@@ -89,6 +89,7 @@ use std::io::{ErrorKind, Read};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -144,6 +145,9 @@ pub struct Server {
     /// Comma-separated list of listening addresses (e.g. "127.0.0.1:8080,127.0.0.1:8081")
     addr: String,
 
+    /// None keeps the default; Some(None) suppresses the response header.
+    server_header: Option<Option<String>>,
+
     /// Counter tracking total number of accepted connections since server start
     accepted: AtomicU64,
 
@@ -170,6 +174,9 @@ pub struct Server {
 
     /// Maximum TLS protocol version to accept
     tls_max_version: Option<String>,
+
+    /// Downstream post-quantum key-exchange policy (`prefer`/`require`/`off`).
+    pq_mode: Option<String>,
 
     /// Whether HTTP/2 protocol is enabled
     enabled_h2: bool,
@@ -517,12 +524,14 @@ impl Server {
             accepted: AtomicU64::new(0),
             processing: AtomicI32::new(0),
             addr: conf.addr.clone(),
+            server_header: conf.server_header.clone(),
             log_parser: p,
             error_template: ErrorTemplate::new(&conf.error_template),
             tls_cipher_list: conf.tls_cipher_list.clone(),
             tls_ciphersuites: conf.tls_ciphersuites.clone(),
             tls_min_version: conf.tls_min_version.clone(),
             tls_max_version: conf.tls_max_version.clone(),
+            pq_mode: conf.pq_mode.clone(),
             threads: conf.threads,
             lets_encrypt_enabled: false,
             global_certificates: conf.global_certificates,
@@ -678,6 +687,7 @@ impl Server {
         let cipher_suites = self.tls_ciphersuites.clone();
         let tls_min_version = self.tls_min_version.clone();
         let tls_max_version = self.tls_max_version.clone();
+        let pq_mode = self.pq_mode.clone();
         let client_ca_pem = self.client_ca_pem.clone();
         let h2_options = self.new_h2_options();
         let h2_idle_timeout = self.h2_idle_timeout;
@@ -730,6 +740,7 @@ impl Server {
                         tls_min_version: tls_min_version.clone(),
                         tls_max_version: tls_max_version.clone(),
                         client_ca_pem: client_ca_pem.clone(),
+                        pq_mode: pq_mode.clone(),
                     })
                     .map_err(|e| Error::Common {
                         category: "tls".to_string(),
@@ -820,6 +831,8 @@ impl Server {
             }
             ctx.conn.tls_cipher = digest_detail.tls_cipher;
             ctx.conn.tls_version = digest_detail.tls_version;
+            ctx.conn.tls_kx_group = digest_detail.tls_kx_group;
+            ctx.conn.tls_pq = digest_detail.tls_pq;
             ctx.conn.tls_peer_organization =
                 digest_detail.tls_peer_organization;
             ctx.conn.tls_peer_serial = digest_detail.tls_peer_serial;
@@ -889,6 +902,11 @@ impl Server {
         // `X-Real-IP` only when the peer is a configured trusted proxy, and
         // caches the answer on the context so plugins see the same value.
         let policy = self.site_proxy_trust.map(|lookup| lookup(&host));
+        // The site's trust policy decides the WAF/rate-limit identity on its
+        // own; the location's forwarding mode only decides what the origin
+        // receives. They used to be coupled through one flag, which is why a
+        // site could trust XFF for its WAF rules but never forward it.
+        let trust_enabled = policy.as_ref().is_some_and(|p| p.enabled);
         // Resolve the legacy client IP first. The per-site forwarded identity
         // is only computed for a location that actually opts into the standard
         // reverse-proxy headers, so turning that feature on for one site no
@@ -909,7 +927,9 @@ impl Server {
                 if !matched {
                     return None;
                 }
-                let candidate_ip = if location.enable_reverse_proxy_headers {
+                let needs_identity =
+                    trust_enabled || location.needs_forwarded_identity();
+                let candidate_ip = if needs_identity {
                     if forwarded.is_none() {
                         forwarded = pingap_core::forwarded_identity(
                             session,
@@ -937,11 +957,19 @@ impl Server {
 
         // The name is all the access log and the per-location metrics
         // need; they pair their own counters by it.
-        if location.enable_reverse_proxy_headers
-            && let Some(identity) = forwarded
-        {
-            ctx.conn.client_ip = Some(identity.client.clone());
-            ctx.conn.forwarded = Some(identity);
+        if trust_enabled {
+            // The WAF, rate limiter and logs use the trusted client IP even
+            // when the origin receives no forwarded headers (`off`).
+            if let Some(identity) = forwarded.take() {
+                ctx.conn.client_ip = Some(identity.client.clone());
+                ctx.conn.forwarded = Some(identity);
+            }
+        } else if location.needs_forwarded_identity() {
+            // No trust: the identity is the TCP peer, which is what the
+            // standard headers must carry.
+            if let Some(identity) = forwarded.take() {
+                ctx.conn.forwarded = Some(identity);
+            }
         }
         ctx.upstream.location = location.name.clone();
         if let Some(captures) = captures {
@@ -1589,6 +1617,70 @@ const MAX_GZIP_DECODE_BYTES: usize = 8 * 1024 * 1024;
 /// bounded pieces instead of one oversized allocation.
 const GZIP_DECODE_CHUNK: usize = 64 * 1024;
 
+/// The identity stamp every response carries unless a policy says otherwise.
+pub const DEFAULT_SERVER_HEADER: &str = "wafred";
+
+/// Runtime source of the deployment-wide Server header policy.
+///
+/// The value is a listener-level setting, but the WAF control plane can change
+/// it at any time. A provider registered here is consulted per response, so a
+/// change applies on the next request instead of waiting for a data-plane
+/// restart; a static per-listener value stays as the fallback for the plain
+/// pingap mode, where the setting comes from the configuration file.
+type ServerHeaderProvider =
+    Arc<dyn Fn() -> Option<Option<String>> + Send + Sync>;
+
+static SERVER_HEADER_PROVIDER: OnceLock<ServerHeaderProvider> = OnceLock::new();
+
+/// Installs the runtime policy source. Idempotent: the first registration
+/// wins, which keeps a reload from swapping the source under a request.
+pub fn set_server_header_provider(provider: ServerHeaderProvider) {
+    let _ = SERVER_HEADER_PROVIDER.set(provider);
+}
+
+/// Applies the effective Server response header policy.
+///
+/// `static_value` is the listener's configured value (the plain pingap path);
+/// a registered provider takes precedence and is evaluated per response.
+fn apply_server_header(
+    headers: &mut ResponseHeader,
+    static_value: &Option<Option<String>>,
+) {
+    // A provider that answers is authoritative (the WAF data plane); without
+    // one the listener's configured value applies (plain pingap mode). The
+    // clone only happens when the provider has no opinion.
+    let policy = SERVER_HEADER_PROVIDER
+        .get()
+        .and_then(|provider| provider())
+        .or_else(|| static_value.clone());
+    apply_server_header_policy(headers, &policy);
+}
+
+/// The policy itself, split out so it can be tested without the process-wide
+/// provider.
+fn apply_server_header_policy(
+    headers: &mut ResponseHeader,
+    policy: &Option<Option<String>>,
+) {
+    match policy {
+        None => {
+            if headers
+                .insert_header("server", DEFAULT_SERVER_HEADER)
+                .is_err()
+            {
+                headers.remove_header("server");
+            }
+        },
+        Some(Some(value)) => {
+            if headers.insert_header("server", value.as_str()).is_err() {
+                headers.remove_header("server");
+            }
+        },
+        Some(None) => {
+            headers.remove_header("server");
+        },
+    }
+}
 /// Parses `[basic] upstream_accept_encoding` into the value to inject.
 ///
 /// Unset and `gzip` both mean "inject `Accept-Encoding: gzip`" - the default -
@@ -1958,11 +2050,11 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> request filter");
         defer!(debug!(target: LOG_TARGET, "<-- request filter"););
-        // Method attribution (see pingwaf-profiler): four relaxed adds on
+        // Method attribution (see wafred-profiler): four relaxed adds on
         // drop, no hash, no lock. The module row (`proxy`) is booked by the
         // same timer, so one instrumentation point covers both tables.
-        let _profile = pingwaf_profiler::timed_method(
-            pingwaf_profiler::Method::ProxyRequestFilter,
+        let _profile = wafred_profiler::timed_method(
+            wafred_profiler::Method::ProxyRequestFilter,
         );
         // pingora cannot stop after early_request_filter, so a plugin that
         // answered at the EarlyRequest step arrives here with its response
@@ -2477,11 +2569,10 @@ impl ProxyHttp for Server {
         self.handle_response_plugin(session, ctx, upstream_response)
             .await?;
 
-        // Identity stamp: every response leaving the edge says `server:
-        // wafred`, the way `server: cloudflare` does. Visitors and site
-        // owners see from the response alone that the edge served it, and a
-        // support request with the x-request-id is attributable in seconds.
-        let _ = upstream_response.insert_header("server", "wafred");
+        // Apply after plugins so neither the origin nor a plugin can override
+        // the listener policy. The runtime provider carries the control-plane
+        // setting; the per-listener value remains the plain proxy fallback.
+        apply_server_header(upstream_response, &self.server_header);
 
         // add server-timing response header. Plugins (the WAF) may have
         // stamped their own timings already: append instead of replacing, so
@@ -2875,6 +2966,47 @@ impl ProxyHttp for Server {
 
 #[cfg(test)]
 mod tests {
+    /// The three Server header policies, independent of the process-wide
+    /// provider (which the data plane registers once).
+    #[test]
+    fn server_header_policy_applies_each_mode() {
+        use super::{DEFAULT_SERVER_HEADER, apply_server_header_policy};
+        use pingora::http::ResponseHeader;
+
+        let build = || {
+            let mut header = ResponseHeader::build(200, None).unwrap();
+            header.insert_header("server", "origin-value").unwrap();
+            header
+        };
+
+        let mut header = build();
+        apply_server_header_policy(&mut header, &None);
+        assert_eq!(
+            DEFAULT_SERVER_HEADER,
+            header.headers.get("server").unwrap()
+        );
+
+        let mut header = build();
+        apply_server_header_policy(
+            &mut header,
+            &Some(Some("edge-1".to_string())),
+        );
+        assert_eq!("edge-1", header.headers.get("server").unwrap());
+
+        let mut header = build();
+        apply_server_header_policy(&mut header, &Some(None));
+        assert!(header.headers.get("server").is_none());
+
+        // An invalid value never reaches the wire: the header is removed
+        // rather than shipped malformed.
+        let mut header = build();
+        apply_server_header_policy(
+            &mut header,
+            &Some(Some("bad\r\nvalue".to_string())),
+        );
+        assert!(header.headers.get("server").is_none());
+    }
+
     use super::*;
     use crate::server_conf::parse_from_conf;
     use ahash::AHashMap;

@@ -10,24 +10,25 @@ use std::collections::{HashMap, HashSet};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
-use pingwaf_proto::control_plane::{
-    AiBotPolicy, AiCrawlConfig, BasicAuthConfig, BasicAuthCredential,
-    BotProtectionConfig, CacheRule, CacheTypeCategory, CacheTypePolicy,
-    ChallengeConfig, CustomErrorPage, FailoverMode, GeoConfig,
-    GlobalCacheSettings, HealthCheckConfig, HostPortBinding, IpAccessRule,
-    LogSettings, OidcAccessRule, OidcConfig, OidcHeaderClaim, PathException,
-    PathMatchType, PathRestriction, RateLimitRule, ResponseReplaceConfig,
-    ResponseReplaceRule, RewriteOperation, RewriteRule, RouteConfig,
-    RuleBundle, RuleOverride, Site, SiteCacheSettings, SiteConfig, SitePolicy,
-    SslConfig, UpstreamConfig, UpstreamPeer, WafConfig, WafRule,
-};
 use prost::Message;
 use prost_types::Timestamp;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    QueryFilter, QueryOrder,
 };
 use uuid::Uuid;
+use wafred_proto::control_plane::{
+    AiBotPolicy, AiCrawlConfig, BasicAuthConfig, BasicAuthCredential,
+    BotProtectionConfig, CacheRule, CacheTypeCategory, CacheTypePolicy,
+    ChallengeConfig, CustomErrorPage, FailoverMode, GeoConfig,
+    GlobalCacheSettings, HealthCheckConfig, HostPortBinding, IpAccessRule,
+    IpGroupSnapshot, LogSettings, OidcAccessRule, OidcConfig, OidcHeaderClaim,
+    PathException, PathMatchType, PathRestriction, RateLimitRule,
+    ResponseReplaceConfig, ResponseReplaceRule, RewriteOperation, RewriteRule,
+    RouteConfig, RuleBundle, RuleOverride, ServerHeaderConfig, Site,
+    SiteCacheSettings, SiteConfig, SitePolicy, SslConfig, UpstreamConfig,
+    UpstreamPeer, WafConfig, WafRule,
+};
 
 use crate::api::challenge::challenge_level;
 use crate::api::ip_rules::ip_action;
@@ -102,6 +103,15 @@ pub fn site_status_proto(status: &str) -> i32 {
 }
 
 /// Maps the persisted ACME challenge type onto `wafred.AcmeChallengeType`.
+pub fn forwarded_headers_proto(value: &str) -> i32 {
+    match value {
+        "append" => 1,
+        "replace" => 2,
+        "off" => 3,
+        _ => 0,
+    }
+}
+
 pub fn acme_challenge_proto(challenge: Option<&str>) -> i32 {
     match challenge {
         Some(acme_challenge::DNS_01) => 1, // ACME_DNS_01
@@ -397,30 +407,6 @@ async fn load_ip_access_rules(
         .await
 }
 
-/// Loads enabled IP groups that apply to a site: all global groups plus any
-/// non-global group explicitly linked to the site via `ip_group_sites`.
-async fn load_ip_groups(
-    db: &DatabaseConnection,
-    site_id: Uuid,
-) -> Result<Vec<ip_groups::Model>, sea_orm::DbErr> {
-    let linked_ids = ip_group_sites::Entity::find()
-        .filter(ip_group_sites::Column::SiteId.eq(site_id))
-        .select_only()
-        .column(ip_group_sites::Column::IpGroupId)
-        .into_query();
-
-    ip_groups::Entity::find()
-        .filter(ip_groups::Column::Enabled.eq(true))
-        .filter(
-            ip_groups::Column::IsGlobal
-                .eq(true)
-                .or(ip_groups::Column::Id.in_subquery(linked_ids)),
-        )
-        .order_by_asc(ip_groups::Column::Name)
-        .all(db)
-        .await
-}
-
 /// Loads the enabled IP groups referenced by the given access rules.
 ///
 /// Group-backed rules expand against these rows at bundle time, so a group
@@ -585,7 +571,40 @@ pub fn rule_to_proto(row: &rule::Model) -> WafRule {
 }
 
 fn rate_limit_to_proto(row: &rate_limit_rules::Model) -> RateLimitRule {
+    let counting_mode = match row.counting_mode.as_str() {
+        "request" => 0,
+        "response" => 1,
+        _ => -1,
+    };
+
+    let mut response_status_codes: Vec<u32> =
+        serde_json::from_value(row.response_status_codes.clone())
+            .unwrap_or_default();
+
+    response_status_codes.sort_unstable();
+    response_status_codes.dedup();
+
+    let valid_response_rule = counting_mode == 1
+        && !response_status_codes.is_empty()
+        && response_status_codes
+            .iter()
+            .all(|code| (200..=599).contains(code))
+        && matches!(
+            row.action.as_str(),
+            "log" | "challenge" | "js_challenge" | "block"
+        )
+        && row.period_seconds > 0
+        && row.threshold > 0
+        && row.mitigation_timeout_seconds >= 0;
+
+    if counting_mode == 0 {
+        response_status_codes.clear();
+    }
+
     RateLimitRule {
+        counting_mode,
+        response_status_codes,
+        response_enabled: row.enabled && valid_response_rule,
         id: row.id.to_string(),
         name: row.name.clone(),
         expression: row.expression.clone(),
@@ -605,7 +624,9 @@ fn rate_limit_to_proto(row: &rate_limit_rules::Model) -> RateLimitRule {
         action: action::to_proto(&row.action),
         mitigation_timeout_seconds: row.mitigation_timeout_seconds.max(0)
             as u32,
-        enabled: row.enabled,
+        // Legacy agents must never enforce response-mode
+        // rules as ordinary request-based rate limits.
+        enabled: row.enabled && counting_mode == 0,
         priority: row.priority.max(0) as u32,
     }
 }
@@ -655,9 +676,15 @@ fn site_cache_settings_to_proto(
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .map(cache_type_policy_to_proto);
+    // The image policy rides on the same bundle message: it is a per-site
+    // cache-adjacent setting, and an old agent ignores the new field.
+    let image_optimization =
+        image_optimization_to_proto(site.image_optimization.as_ref());
     if site.cache_max_file_size_mb.is_none()
         && type_limits.is_none()
         && type_policy.is_none()
+        && image_optimization.is_none()
+        && !site.response_compression_enabled
     {
         return None;
     }
@@ -667,6 +694,29 @@ fn site_cache_settings_to_proto(
             .map(|value| value.max(0) as u32),
         type_max_file_size_mb: type_limits.unwrap_or_default(),
         type_policy,
+        image_optimization,
+        response_compression_enabled: site.response_compression_enabled,
+    })
+}
+
+/// Maps the stored image-optimization JSON onto its proto message.
+///
+/// An unparsable document (hand-edited row, an old writer) is dropped rather
+/// than failing the whole bundle: the site then keeps its originals.
+fn image_optimization_to_proto(
+    value: Option<&serde_json::Value>,
+) -> Option<wafred_proto::control_plane::ImageOptimization> {
+    let value = value?;
+    let policy: crate::api::cache::ImageOptimization =
+        serde_json::from_value(value.clone()).ok()?;
+    Some(wafred_proto::control_plane::ImageOptimization {
+        enabled: policy.enabled,
+        formats: policy.formats,
+        png_quality: policy.png_quality,
+        jpeg_quality: policy.jpeg_quality,
+        avif_quality: policy.avif_quality,
+        webp_quality: policy.webp_quality,
+        avif_speed: policy.avif_speed,
     })
 }
 
@@ -885,6 +935,7 @@ fn ssl_to_proto(
         always_use_https: row.always_use_https,
         enabled: row.https_enabled,
         max_tls_version: row.max_tls_version.clone().unwrap_or_default(),
+        pq_mode: row.pq_mode.clone(),
         self_signed: row.self_signed,
         mtls_enabled: row.mtls_enabled,
         mtls_client_ca: row.mtls_client_ca.clone().unwrap_or_default(),
@@ -1010,6 +1061,7 @@ fn pools_to_proto(
                 .tunnel_id
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
+            pq_mode: pool.pq_mode.clone(),
         });
     }
     configs
@@ -1255,10 +1307,18 @@ fn waf_config_to_proto(
 fn ip_access_rule_to_proto(
     row: &ip_access_rules::Model,
     groups: &HashMap<Uuid, ip_groups::Model>,
+    compact: bool,
 ) -> Option<IpAccessRule> {
     let mut ip_ranges = row.ip_ranges.clone();
+    let mut group_key = String::new();
     if let Some(group) = row.group_id.and_then(|gid| groups.get(&gid)) {
-        ip_ranges = group.ip_ranges.clone();
+        if compact {
+            // The ranges travel once in `SiteConfig.ip_groups`.
+            group_key = group.group_key.clone();
+            ip_ranges = Vec::new();
+        } else {
+            ip_ranges = group.ip_ranges.clone();
+        }
     } else if ip_ranges.is_empty() {
         return None;
     }
@@ -1271,27 +1331,40 @@ fn ip_access_rule_to_proto(
         enabled: row.enabled,
         path: row.path.clone(),
         match_type: path_match_type(&row.match_type),
+        group_key,
     })
 }
 
 /// Converts an IP group row into the same `IpAccessRule` proto message so that
 /// agents can apply group-level allow/block lists alongside per-site rules.
-fn ip_group_to_proto(row: &ip_groups::Model) -> IpAccessRule {
+fn ip_group_to_proto(row: &ip_groups::Model, compact: bool) -> IpAccessRule {
     IpAccessRule {
         id: row.id.to_string(),
         name: row.name.clone(),
-        ip_ranges: row.ip_ranges.clone(),
+        ip_ranges: if compact {
+            Vec::new()
+        } else {
+            row.ip_ranges.clone()
+        },
         action: ip_action::to_proto(&row.action),
         note: row.description.clone().unwrap_or_default(),
         enabled: row.enabled,
         // Group rules are fleet-wide and have no per-site path scope.
         path: String::new(),
         match_type: PathMatchType::PathMatchPrefix as i32,
+        group_key: if compact {
+            row.group_key.clone()
+        } else {
+            String::new()
+        },
     }
 }
 
 /// Converts stored geo rules into the protocol representation.
-fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
+fn geo_to_proto(
+    row: Option<&geo_rules::Model>,
+    exempt_ips: Vec<String>,
+) -> GeoConfig {
     match row {
         Some(g) => GeoConfig {
             enabled: g.enabled,
@@ -1310,6 +1383,7 @@ fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
             action: action::to_proto(&g.action),
             path: g.path.clone(),
             match_type: path_match_type(&g.match_type),
+            exempt_ips,
         },
         None => GeoConfig {
             enabled: false,
@@ -1320,6 +1394,7 @@ fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
             action: action::to_proto(action::BLOCK),
             path: String::new(),
             match_type: PathMatchType::PathMatchPrefix as i32,
+            exempt_ips: Vec::new(),
         },
     }
 }
@@ -1681,7 +1756,7 @@ fn rewrite_rule_to_proto(row: &rewrite_rules::Model) -> RewriteRule {
     RewriteRule {
         id: row.id.to_string(),
         name: row.name.clone(),
-        match_expression: row.condition_expr.clone().unwrap_or_default(),
+        match_expression: row.condition_expr.clone(),
         direction: if row.direction == "response" { 1 } else { 0 },
         operations: parse_operations(&row.operations),
         enabled: row.enabled,
@@ -1745,10 +1820,23 @@ fn error_page_to_proto(row: &error_pages::Model) -> CustomErrorPage {
 }
 
 /// Builds the complete [`RuleBundle`] for one site.
-pub async fn build_rule_bundle(
+///
+/// Returns the IP group snapshots the site references alongside the bundle:
+/// `build_site_config` deduplicates them into `SiteConfig.ip_groups` for
+/// compact bundles, and the legacy bundle carries them per site.
+pub async fn build_rule_bundle_with_groups(
     db: &DatabaseConnection,
     site_row: &site::Model,
-) -> Result<RuleBundle, sea_orm::DbErr> {
+    compact: bool,
+) -> Result<(RuleBundle, Vec<IpGroupSnapshot>), sea_orm::DbErr> {
+    let globals =
+        crate::api::global_policies::load(db).await.map_err(|err| {
+            DbErr::Custom(format!("global_policy_defaults: {err}"))
+        })?;
+    let effective_site =
+        crate::api::global_policies::resolve_site_fields(site_row, &globals);
+    let site_row = &effective_site;
+
     let rules_rows = load_rules(db, site_row.id).await?;
     let groups = load_rule_groups(db, site_row.id).await?;
     let rate_limits = load_rate_limits(db, site_row.id).await?;
@@ -1757,13 +1845,39 @@ pub async fn build_rule_bundle(
     let pools = load_pools(db, site_row.id).await?;
     let routes = load_routes(db, site_row.id).await?;
     let route_groups = load_route_groups(db, &routes).await?;
-    let ssl = load_ssl(db, site_row.id).await?;
+    let ssl = crate::api::global_policies::resolve_ssl(
+        load_ssl(db, site_row.id).await?,
+        &globals,
+    );
     let ip_rules = load_ip_access_rules(db, site_row.id).await?;
-    let ip_groups = load_ip_groups(db, site_row.id).await?;
+    let ip_groups = crate::api::ip_groups::available_to_site(site_row.id)
+        .all(db)
+        .await?;
+    let ip_group_snapshots: Vec<IpGroupSnapshot> = ip_groups
+        .iter()
+        .map(|group| IpGroupSnapshot {
+            group_key: group.group_key.clone(),
+            ip_ranges: group.ip_ranges.clone(),
+        })
+        .collect();
     let referenced_groups = load_referenced_groups(db, &ip_rules).await?;
-    let geo = load_geo_rules(db, site_row.id).await?;
-    let challenge = load_challenge_settings(db, site_row.id).await?;
-    let waf_settings = load_waf_settings(db, site_row.id).await?;
+    let geo_row = load_geo_rules(db, site_row.id).await?;
+    // Exempt IPs are a global-baseline feature: only sites that inherit the
+    // geo policy pick them up; custom sites use their own IP allow rules.
+    let geo_exempt_ips = if geo_row.as_ref().is_some_and(|r| r.inherit_global) {
+        globals.parsed_geo().exempt_ips
+    } else {
+        Vec::new()
+    };
+    let geo = crate::api::global_policies::resolve_geo(geo_row, &globals);
+    let challenge = crate::api::global_policies::resolve_challenge(
+        load_challenge_settings(db, site_row.id).await?,
+        &globals,
+    );
+    let waf_settings = crate::api::global_policies::resolve_waf(
+        load_waf_settings(db, site_row.id).await?,
+        &globals,
+    );
     let basic_auth = load_basic_auth(db, site_row.id).await?;
     let (oidc, oidc_provider_row) =
         load_oidc_with_provider(db, site_row.id).await?;
@@ -1772,10 +1886,13 @@ pub async fn build_rule_bundle(
     let certificates = load_certificates(db, site_row.id).await?;
     let path_exceptions = load_path_exceptions(db, site_row.id).await?;
     let path_restrictions = load_path_restrictions(db, site_row.id).await?;
-    let bot = load_bot_protection(db, site_row.id).await?;
+    let bot = crate::api::global_policies::resolve_bot(
+        load_bot_protection(db, site_row.id).await?,
+        &globals,
+    );
     let verified_bot_ranges =
         load_verified_bot_ranges(db, bot.as_ref()).await?;
-    let ai_crawl = load_ai_crawl(db, site_row, &routes).await?;
+    let ai_crawl = load_ai_crawl(db, site_row, &routes, &globals).await?;
     let mtls = load_mtls(db, site_row.id).await?;
     // A missing settings row means observation mode was never switched on, so
     // the data plane keeps enforcing; the failover default likewise falls
@@ -1829,6 +1946,13 @@ pub async fn build_rule_bundle(
     // Deployment-wide access-log filtering. A read failure leaves the field
     // unset, which the agent reads as "never skip logging" (fail-open), the
     // same degradation an old server without the field produces.
+    let server_header = crate::api::server_header_settings::load(db)
+        .await
+        .ok()
+        .map(|setting| ServerHeaderConfig {
+            mode: setting.mode,
+            value: setting.value,
+        });
     let log_settings =
         crate::api::log_retention::load(db)
             .await
@@ -1888,12 +2012,27 @@ pub async fn build_rule_bundle(
             waf_settings.as_ref(),
         )),
         rate_limit_rules: rate_limits.iter().map(rate_limit_to_proto).collect(),
+        ip_groups: if compact {
+            Vec::new()
+        } else {
+            ip_group_snapshots.clone()
+        },
+        ip_group_keys: if compact {
+            ip_groups
+                .iter()
+                .map(|group| group.group_key.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
         ip_access_rules: ip_rules
             .iter()
-            .filter_map(|row| ip_access_rule_to_proto(row, &referenced_groups))
-            .chain(ip_groups.iter().map(ip_group_to_proto))
+            .filter_map(|row| {
+                ip_access_rule_to_proto(row, &referenced_groups, compact)
+            })
+            .chain(ip_groups.iter().map(|row| ip_group_to_proto(row, compact)))
             .collect(),
-        geo: Some(geo_to_proto(geo.as_ref())),
+        geo: Some(geo_to_proto(geo.as_ref(), geo_exempt_ips)),
         cache_rules: caches
             .iter()
             .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
@@ -1937,10 +2076,22 @@ pub async fn build_rule_bundle(
         path_restrictions: path_restrictions_to_proto(&path_restrictions),
         tunnels,
         tunnel_settings: Some(tunnel_settings),
+        server_header,
     };
 
     bundle.config_hash = fingerprint(&bundle);
-    Ok(bundle)
+    Ok((bundle, ip_group_snapshots))
+}
+
+/// Builds a legacy (per-site ranges) [`RuleBundle`], for the unused
+/// `SyncRules` stream and the configuration-history snapshot.
+pub async fn build_rule_bundle(
+    db: &DatabaseConnection,
+    site_row: &site::Model,
+) -> Result<RuleBundle, sea_orm::DbErr> {
+    build_rule_bundle_with_groups(db, site_row, false)
+        .await
+        .map(|(bundle, _)| bundle)
 }
 
 /// Reads the site's AI crawler policy into its protocol shape.
@@ -1953,17 +2104,23 @@ async fn load_ai_crawl(
     db: &DatabaseConnection,
     site_row: &site::Model,
     routes: &[site_routes::Model],
+    globals: &crate::models::global_policy_defaults::Model,
 ) -> Result<Option<AiCrawlConfig>, DbErr> {
-    let settings = crate::api::ai_crawl::load_settings(db, site_row.id)
+    let (raw_settings, inherit_global) =
+        crate::api::ai_crawl::load_settings_with_inherit(db, site_row.id)
+            .await
+            .map_err(|err| {
+                DbErr::Custom(format!("ai_crawl settings: {err}"))
+            })?;
+    let raw_policies = crate::api::ai_crawl::load_policies(db, site_row.id)
         .await
-        .map_err(|err| {
-        DbErr::Custom(format!("ai_crawl settings: {err}"))
-    })?;
-    let policies = crate::api::ai_crawl::load_policies(db, site_row.id)
-        .await
-        .map_err(|err| {
-        DbErr::Custom(format!("ai_crawl policies: {err}"))
-    })?;
+        .map_err(|err| DbErr::Custom(format!("ai_crawl policies: {err}")))?;
+    let (settings, policies) = crate::api::global_policies::resolve_ai_crawl(
+        raw_settings,
+        raw_policies,
+        inherit_global,
+        globals,
+    );
 
     let robots_body =
         render_ai_file(&settings.robots_mode, &settings.robots_body, || {
@@ -2140,6 +2297,7 @@ fn merge_trusted_proxy_ranges(
 pub async fn build_site_config(
     db: &DatabaseConnection,
     site_ids: Option<&[Uuid]>,
+    compact: bool,
 ) -> Result<SiteConfig, sea_orm::DbErr> {
     let mut query = site::Entity::find().order_by_asc(site::Column::Domain);
     if let Some(ids) = site_ids {
@@ -2150,6 +2308,15 @@ pub async fn build_site_config(
                 sites: Vec::new(),
                 updated_at: to_timestamp(Utc.timestamp_opt(0, 0).unwrap()),
                 config_hash: String::new(),
+                server_header: crate::api::server_header_settings::load(db)
+                    .await
+                    .ok()
+                    .map(|value| ServerHeaderConfig {
+                        mode: value.mode,
+                        value: value.value,
+                    }),
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
             };
             config.config_hash = fingerprint(&config);
             return Ok(config);
@@ -2157,10 +2324,20 @@ pub async fn build_site_config(
         query = query.filter(site::Column::Id.is_in(ids.iter().copied()));
     }
     let rows = query.all(db).await?;
+    let globals =
+        crate::api::global_policies::load(db).await.map_err(|err| {
+            DbErr::Custom(format!("global_policy_defaults: {err}"))
+        })?;
+    let effective_rows: Vec<site::Model> = rows
+        .iter()
+        .map(|row| {
+            crate::api::global_policies::resolve_site_fields(row, &globals)
+        })
+        .collect();
 
     // Resolve every trusted-proxy IP group the sites reference in one query;
     // disabled groups are skipped so they stop widening the trust scope.
-    let mut group_ids: Vec<Uuid> = rows
+    let mut group_ids: Vec<Uuid> = effective_rows
         .iter()
         .flat_map(|row| row.trusted_proxy_group_ids.iter().copied())
         .collect();
@@ -2204,10 +2381,19 @@ pub async fn build_site_config(
         }
     }
 
-    let mut sites = Vec::with_capacity(rows.len());
+    let mut sites = Vec::with_capacity(effective_rows.len());
     let mut updated_at = Utc.timestamp_opt(0, 0).unwrap();
-    for row in &rows {
-        let bundle = build_rule_bundle(db, row).await?;
+    // Compact bundles send each group's CIDRs once at the top level while
+    // each site carries only the keys it may reference.
+    let mut top_level_groups = std::collections::BTreeMap::new();
+    for row in &effective_rows {
+        let (bundle, groups) =
+            build_rule_bundle_with_groups(db, row, compact).await?;
+        if compact {
+            for group in groups {
+                top_level_groups.insert(group.group_key.clone(), group);
+            }
+        }
         if row.updated_at > updated_at {
             updated_at = row.updated_at;
         }
@@ -2221,6 +2407,7 @@ pub async fn build_site_config(
             trust_proxy_headers: row.trust_proxy_headers,
             trusted_header: row.trusted_header.clone(),
             trust_last_hop: row.trust_last_hop,
+            forwarded_headers: forwarded_headers_proto(&row.forwarded_headers),
             downstream_timeout_secs:
                 crate::defaults::normalize_site_downstream_timeout_secs(
                     row.downstream_timeout_secs,
@@ -2249,6 +2436,22 @@ pub async fn build_site_config(
         sites,
         updated_at: to_timestamp(updated_at),
         config_hash: String::new(),
+        server_header: crate::api::server_header_settings::load(db)
+            .await
+            .ok()
+            .map(|value| ServerHeaderConfig {
+                mode: value.mode,
+                value: value.value,
+            }),
+        ip_groups: if compact {
+            top_level_groups.into_values().collect()
+        } else {
+            Vec::new()
+        },
+        upstream_pq_mode: crate::api::tls_settings::load(db)
+            .await
+            .map(|settings| settings.upstream_pq_mode)
+            .unwrap_or_default(),
     };
     config.config_hash = fingerprint(&config);
     Ok(config)
@@ -2258,6 +2461,94 @@ pub async fn build_site_config(
 mod tests {
     use super::*;
     use crate::models::route_match_type;
+
+    #[test]
+    fn forwarded_headers_proto_maps_three_modes() {
+        assert_eq!(forwarded_headers_proto("append"), 1);
+        assert_eq!(forwarded_headers_proto("replace"), 2);
+        assert_eq!(forwarded_headers_proto("off"), 3);
+        // Rows that predate the column keep the agent's legacy default.
+        assert_eq!(forwarded_headers_proto(""), 0);
+        assert_eq!(forwarded_headers_proto("unknown"), 0);
+    }
+
+    /// The per-site compression switch must travel in the site cache
+    /// settings, including when it is the only non-default field: otherwise
+    /// the bundle would omit the settings and the edge would never see it.
+    #[test]
+    fn response_compression_reaches_the_site_cache_settings() {
+        let timestamp = Utc::now();
+        let mut site = crate::models::site::Model {
+            id: Uuid::nil(),
+            user_id: Uuid::nil(),
+            name: "site".to_string(),
+            domain: "example.com".to_string(),
+            alternate_domains: Vec::new(),
+            target_tags: Vec::new(),
+            status: "active".to_string(),
+            plan: "free".to_string(),
+            cache_quota_mb: 1024,
+            cache_max_file_size_mb: None,
+            cache_type_limits_mb: None,
+            cache_type_policy: None,
+            image_optimization: None,
+            response_compression_enabled: false,
+            trust_proxy_headers: false,
+            trusted_header: crate::models::trusted_header::DEFAULT.to_string(),
+            trust_last_hop: true,
+            failover_policy: "inherit".to_string(),
+            trusted_proxy_ranges: Vec::new(),
+            forwarded_headers: "append".to_string(),
+            trusted_proxy_group_ids: Vec::new(),
+            origin_verify_cert: None,
+            downstream_timeout_secs: 60,
+            response_replace: None,
+            created_at: timestamp,
+            updated_at: timestamp,
+        };
+        // Every cache field at its default: the bundle stays absent, so an
+        // older agent sees exactly what it saw before the field existed.
+        assert!(site_cache_settings_to_proto(&site).is_none());
+
+        site.response_compression_enabled = true;
+        let proto = site_cache_settings_to_proto(&site).expect("settings");
+        assert!(proto.response_compression_enabled);
+    }
+
+    #[test]
+    fn the_image_policy_reaches_the_bundle() {
+        // Never configured: the field is absent, an old agent is unaffected.
+        assert!(image_optimization_to_proto(None).is_none());
+        // Unparsable (a hand-edited row): dropped, not fatal.
+        assert!(image_optimization_to_proto(Some(
+            &serde_json::json!({"enabled": "yes"})
+        ))
+        .is_none());
+        // Configured: every knob travels.
+        let value = serde_json::json!({
+            "enabled": true,
+            "formats": ["avif", "webp"],
+            "png_quality": 91,
+            "jpeg_quality": 82,
+            "avif_quality": 73,
+            "avif_speed": 5
+        });
+        let proto = image_optimization_to_proto(Some(&value)).expect("policy");
+        assert!(proto.enabled);
+        assert_eq!(proto.formats, vec!["avif".to_string(), "webp".to_string()]);
+        assert_eq!(proto.png_quality, 91);
+        assert_eq!(proto.jpeg_quality, 82);
+        assert_eq!(proto.avif_quality, 73);
+        assert_eq!(proto.avif_speed, 5);
+        // A disabled policy is still sent: "configured off" differs from
+        // "never configured" only in the console, and the data plane ignores
+        // it either way.
+        let off = image_optimization_to_proto(Some(&serde_json::json!({
+            "enabled": false
+        })))
+        .expect("disabled policy");
+        assert!(!off.enabled);
+    }
 
     #[test]
     fn timestamps_roundtrip() {
@@ -2276,6 +2567,107 @@ mod tests {
         assert_eq!(acme_challenge_proto(Some(acme_challenge::DNS_01)), 1);
         assert_eq!(acme_challenge_proto(Some(acme_challenge::HTTP_01)), 0);
         assert_eq!(acme_challenge_proto(None), 0);
+    }
+
+    /// Issue #133: a 109k-CIDR global group, duplicated per site and again in
+    /// the site's IP access rules, pushed the bundle past tonic's 4 MiB
+    /// default and the agent could never sync. The limits and the compact
+    /// bundle both have to keep this below `MAX_GRPC_MESSAGE_SIZE`.
+    #[test]
+    fn a_large_ip_group_exceeds_the_old_grpc_limit() {
+        let ranges: Vec<String> = (0..109_205)
+            .map(|i| {
+                format!("10.{}.{}.0/24", (i / 65_536) % 256, (i / 256) % 256)
+            })
+            .collect();
+        let bundle = RuleBundle {
+            ip_groups: vec![IpGroupSnapshot {
+                group_key: "shield".to_string(),
+                ip_ranges: ranges.clone(),
+            }],
+            ip_access_rules: vec![IpAccessRule {
+                id: "shield".to_string(),
+                name: "IP Shield Blacklist".to_string(),
+                ip_ranges: ranges,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let config = SiteConfig {
+            sites: (0..3)
+                .map(|i| Site {
+                    id: format!("site-{i}"),
+                    name: format!("site-{i}"),
+                    domain: format!("s{i}.example.com"),
+                    rules: Some(bundle.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let encoded = config.encoded_len();
+        assert!(
+            encoded > 4 * 1024 * 1024,
+            "the regression needs a bundle over the old 4 MiB default, got {encoded}"
+        );
+        assert!(encoded < wafred_proto::MAX_GRPC_MESSAGE_SIZE);
+    }
+
+    /// Compact bundles reference the group by key and send its ranges once
+    /// in `SiteConfig.ip_groups`; the legacy form embeds them per site.
+    #[test]
+    fn compact_ip_groups_carry_the_key_not_the_ranges() {
+        let group =
+            ip_group_model(Uuid::new_v4(), &["10.0.0.0/8", "192.168.0.0/16"]);
+        let legacy = ip_group_to_proto(&group, false);
+        assert_eq!(legacy.ip_ranges, group.ip_ranges);
+        assert!(legacy.group_key.is_empty());
+
+        let compact = ip_group_to_proto(&group, true);
+        assert!(compact.ip_ranges.is_empty());
+        assert_eq!(compact.group_key, group.group_key);
+    }
+
+    /// The compact form sends a 109k-CIDR group once for the whole bundle
+    /// instead of once per site (and again in each site's access rules).
+    #[test]
+    fn a_compact_bundle_keeps_one_copy_of_a_large_group() {
+        let ranges: Vec<String> = (0..109_205)
+            .map(|i| {
+                format!("10.{}.{}.0/24", (i / 65_536) % 256, (i / 256) % 256)
+            })
+            .collect();
+        let sites: Vec<Site> = (0..3)
+            .map(|i| Site {
+                id: format!("site-{i}"),
+                name: format!("site-{i}"),
+                domain: format!("s{i}.example.com"),
+                rules: Some(RuleBundle {
+                    ip_group_keys: vec!["shield".to_string()],
+                    ip_access_rules: vec![IpAccessRule {
+                        id: "shield".to_string(),
+                        name: "IP Shield Blacklist".to_string(),
+                        group_key: "shield".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let config = SiteConfig {
+            sites,
+            ip_groups: vec![IpGroupSnapshot {
+                group_key: "shield".to_string(),
+                ip_ranges: ranges,
+            }],
+            ..Default::default()
+        };
+        let encoded = config.encoded_len();
+        assert!(
+            encoded < 2 * 1024 * 1024,
+            "compact bundle must carry the group once, got {encoded}"
+        );
     }
 
     #[test]
@@ -2359,6 +2751,7 @@ mod tests {
             verified_ip_group_id: None,
             ip_verification_enabled: false,
             dns_verification_enabled: false,
+            inherit_global: false,
             updated_at: Utc::now(),
         }
     }
@@ -2630,6 +3023,7 @@ mod tests {
             monitor_stacks: stacks,
             monitor_managed_rules: managed_rules,
             body_stage_timeout_secs: DEFAULT_BODY_STAGE_TIMEOUT_SECS,
+            inherit_global: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -2862,6 +3256,10 @@ mod tests {
     ) -> site_upstream_pools::Model {
         site_upstream_pools::Model {
             tunnel_id: None,
+            pq_mode: "inherit".into(),
+            last_kx_group: None,
+            last_pq: None,
+            last_probed_at: None,
             id: Uuid::new_v4(),
             site_id: Uuid::nil(),
             name: name.into(),
@@ -3172,6 +3570,7 @@ mod tests {
         let group = ip_groups::Model {
             id: group_id,
             name: "internal".into(),
+            group_key: "internal-test".into(),
             description: None,
             ip_ranges: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
             action: "allow".into(),
@@ -3269,6 +3668,7 @@ mod tests {
         ip_groups::Model {
             id,
             name: "group".into(),
+            group_key: "group-test".into(),
             description: None,
             ip_ranges: ranges.iter().map(|r| r.to_string()).collect(),
             action: "allow".into(),
@@ -3296,23 +3696,26 @@ mod tests {
         let mut groups = HashMap::new();
         groups.insert(group_id, group.clone());
         let proto =
-            ip_access_rule_to_proto(&grouped, &groups).expect("expands");
+            ip_access_rule_to_proto(&grouped, &groups, false).expect("expands");
         assert_eq!(proto.ip_ranges, group.ip_ranges);
         assert_eq!(proto.action, ip_action::to_proto("block"));
         assert_eq!(proto.name, "rule");
 
         // A group-backed rule whose group is missing or disabled is skipped
         // when it has no ranges of its own.
-        assert!(ip_access_rule_to_proto(&grouped, &HashMap::new()).is_none());
+        assert!(
+            ip_access_rule_to_proto(&grouped, &HashMap::new(), false).is_none()
+        );
 
         // A manual rule keeps its own ranges and ignores groups entirely.
         let manual = ip_rule_model(None, vec!["10.0.0.0/8".to_string()]);
-        let proto = ip_access_rule_to_proto(&manual, &groups).expect("manual");
+        let proto =
+            ip_access_rule_to_proto(&manual, &groups, false).expect("manual");
         assert_eq!(proto.ip_ranges, vec!["10.0.0.0/8".to_string()]);
 
         // A rule with neither group nor ranges matches nothing and is skipped.
         let empty = ip_rule_model(None, Vec::new());
-        assert!(ip_access_rule_to_proto(&empty, &groups).is_none());
+        assert!(ip_access_rule_to_proto(&empty, &groups, false).is_none());
     }
 
     /* ── Linked certificates reach the data plane ─────────────────── */
@@ -3365,6 +3768,13 @@ mod tests {
             https_enabled: true,
             min_tls_version: "1.2".to_string(),
             max_tls_version: None,
+            pq_mode: "prefer".to_string(),
+            last_tls_version: None,
+            last_kx_group: None,
+            last_pq: None,
+            last_posture_at: None,
+            last_tls_backend: None,
+            last_pq_available: None,
             self_signed: false,
             certificate_id: None,
             mtls_enabled: false,
@@ -3376,6 +3786,7 @@ mod tests {
             always_use_https: false,
             http1_enabled: true,
             http2_enabled: true,
+            tls_policy_inherit_global: false,
             created_at: Utc::now(),
         }
     }
@@ -3554,5 +3965,152 @@ mod tests {
 
         assert!(ssl.cert_pem.is_empty());
         assert!(ssl.self_signed);
+    }
+}
+
+#[cfg(test)]
+mod response_rate_proto_tests {
+    use super::*;
+
+    fn fixture() -> rate_limit_rules::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-4111-8111-111111111111",
+            "site_id": "22222222-2222-4222-8222-222222222222",
+            "name": "Response compatibility test",
+            "expression": "",
+            "exception_expression": "",
+            "characteristics": ["ip"],
+            "counting_mode": "response",
+            "response_status_codes": [404, 403, 404],
+            "period_seconds": 60,
+            "threshold": 30,
+            "action": "block",
+            "mitigation_timeout_seconds": 300,
+            "enabled": true,
+            "priority": 100,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn response_rule_is_disabled_for_legacy_agents() {
+        let row = fixture();
+        let rule = rate_limit_to_proto(&row);
+
+        assert_eq!(rule.counting_mode, 1);
+        assert!(!rule.enabled);
+        assert!(rule.response_enabled);
+
+        assert_eq!(rule.response_status_codes, vec![403, 404]);
+    }
+
+    #[test]
+    fn disabled_response_rule_stays_disabled() {
+        let mut row = fixture();
+        row.enabled = false;
+
+        let rule = rate_limit_to_proto(&row);
+
+        assert!(!rule.enabled);
+        assert!(!rule.response_enabled);
+    }
+
+    #[test]
+    fn request_rule_remains_legacy_compatible() {
+        let mut row = fixture();
+        row.counting_mode = "request".to_string();
+
+        let rule = rate_limit_to_proto(&row);
+
+        assert_eq!(rule.counting_mode, 0);
+        assert!(rule.enabled);
+        assert!(!rule.response_enabled);
+        assert!(rule.response_status_codes.is_empty());
+    }
+
+    #[test]
+    fn disabled_request_rule_stays_disabled() {
+        let mut row = fixture();
+        row.counting_mode = "request".to_string();
+        row.enabled = false;
+
+        let rule = rate_limit_to_proto(&row);
+
+        assert!(!rule.enabled);
+        assert!(!rule.response_enabled);
+    }
+
+    #[test]
+    fn unknown_counting_mode_is_disabled() {
+        let mut row = fixture();
+        row.counting_mode = "unknown".to_string();
+
+        let rule = rate_limit_to_proto(&row);
+
+        assert!(!rule.enabled);
+        assert!(!rule.response_enabled);
+    }
+
+    #[test]
+    fn invalid_status_configuration_is_disabled() {
+        for statuses in [
+            serde_json::json!([]),
+            serde_json::json!([199]),
+            serde_json::json!([600]),
+            serde_json::json!([404, 999]),
+            serde_json::json!("404"),
+            serde_json::json!(null),
+        ] {
+            let mut row = fixture();
+            row.response_status_codes = statuses;
+
+            let rule = rate_limit_to_proto(&row);
+
+            assert!(!rule.enabled);
+            assert!(!rule.response_enabled);
+        }
+    }
+
+    #[test]
+    fn unsupported_response_actions_are_disabled() {
+        for action in ["allow", "basic_auth", "unknown", ""] {
+            let mut row = fixture();
+            row.action = action.to_string();
+
+            let rule = rate_limit_to_proto(&row);
+
+            assert!(!rule.enabled);
+            assert!(!rule.response_enabled);
+        }
+    }
+
+    #[test]
+    fn valid_response_actions_are_enabled() {
+        for action in ["log", "challenge", "js_challenge", "block"] {
+            let mut row = fixture();
+            row.action = action.to_string();
+
+            let rule = rate_limit_to_proto(&row);
+
+            assert!(!rule.enabled);
+            assert!(rule.response_enabled);
+        }
+    }
+
+    #[test]
+    fn invalid_counter_parameters_are_disabled() {
+        let mut row = fixture();
+        row.period_seconds = 0;
+        assert!(!rate_limit_to_proto(&row).response_enabled);
+
+        let mut row = fixture();
+        row.threshold = 0;
+        assert!(!rate_limit_to_proto(&row).response_enabled);
+
+        let mut row = fixture();
+        row.mitigation_timeout_seconds = -1;
+        assert!(!rate_limit_to_proto(&row).response_enabled);
     }
 }

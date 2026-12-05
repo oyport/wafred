@@ -53,8 +53,17 @@ use pingap_core::{
 use pingap_util::{IpRules, base64_decode};
 use pingora::http::{ResponseHeader, Version};
 use pingora::proxy::Session;
-use pingwaf_agent::body_budget::{BodyBudget, LOG_BODY_BUDGET_BYTES};
-use pingwaf_agent::cache::{
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tor_geoip::GeoipDb;
+use tracing::{debug, warn};
+use wafred_agent::body_budget::{BodyBudget, LOG_BODY_BUDGET_BYTES};
+use wafred_agent::cache::{
     AiCrawlConfig as CacheAiCrawlConfig,
     BasicAuthConfig as CacheBasicAuthConfig,
     BotProtectionConfig as CacheBotProtection, GeoConfig as CacheGeoConfig,
@@ -66,27 +75,18 @@ use pingwaf_agent::cache::{
     WafConfig as CacheWafConfig, WafMode as CacheWafMode,
     WafRule as CacheWafRule,
 };
-use pingwaf_agent::{AccessLogEntry, SecurityEvent, WafredAgent};
-use pingwaf_challenge::{
+use wafred_agent::{AccessLogEntry, SecurityEvent, WafredAgent};
+use wafred_challenge::{
     CLEARANCE_COOKIE_NAME, CookieManager, generate_request_id,
 };
-use pingwaf_waf::rules::{
+use wafred_waf::rules::{
     EvalContext, Expression, evaluate as evaluate_expression, parse_expression,
 };
-use pingwaf_waf::{
+use wafred_waf::{
     CategorySet, CompiledRule, RequestData, RuleAction, ScoreBreakdown,
     StackSet, WafAction, WafEngine, WafEngineConfig, WafLevel, WafMode,
     WafVerdict,
 };
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::{Duration, Instant};
-use tor_geoip::GeoipDb;
-use tracing::{debug, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -279,7 +279,7 @@ impl BasicAuthGate {
     }
 }
 
-/// Whether this site's chain carries a plugin that serves `/_pingwaf/*`.
+/// Whether this site's chain carries a plugin that serves `/_wafred/*`.
 ///
 /// `visitor_auth` is registered only for `local` and `both` sites (the OIDC
 /// plugin covers the rest), so on any other site those paths are not an
@@ -459,7 +459,7 @@ fn cache_timing_desc(session: &Session) -> &'static str {
 }
 
 /// Request-phase time the WAF plugin spent on this request, as recorded by the
-/// proxy's plugin runner (`pingwaf:waf`).
+/// proxy's plugin runner (`wafred:waf`).
 fn waf_processing_ms(ctx: &Ctx) -> u64 {
     ctx.features
         .as_ref()
@@ -1039,7 +1039,8 @@ struct SiteContext {
 impl SiteContext {
     fn build(site_rules: &CacheSiteRules) -> Self {
         let waf_cfg = site_rules.waf_config.as_ref();
-        let rate_limits = RateLimitPolicy::build(site_rules);
+        let ip_groups = site_ip_group_map(site_rules);
+        let rate_limits = RateLimitPolicy::build(site_rules, &ip_groups);
         let basic_auth = site_rules
             .basic_auth
             .as_ref()
@@ -1057,7 +1058,7 @@ impl SiteContext {
             // also return Disabled so it cannot fall back to the base engine.
             engine: waf_cfg
                 .filter(|cfg| cfg.enabled && cfg.mode != CacheWafMode::Off)
-                .map(|cfg| Arc::new(build_site_engine(cfg))),
+                .map(|cfg| Arc::new(build_site_engine(cfg, &ip_groups))),
             policy: AccessPolicy::build(site_rules),
             bot: site_rules
                 .bot_protection
@@ -1238,6 +1239,8 @@ struct GeoRule {
     allowed_countries: HashSet<String>,
     blocked_asns: HashSet<u32>,
     block_unknown: bool,
+    /// Clients in these ranges bypass the geo / ASN restriction.
+    exempt: Option<Arc<IpRules>>,
     challenge: bool,
     /// The policy answers with a basic auth prompt instead of a block page.
     basic_auth: bool,
@@ -1474,6 +1477,11 @@ impl AccessPolicy {
         if !geo.path.as_ref().is_none_or(|scope| scope.matches(path)) {
             return PolicyOutcome::NoMatch;
         }
+        if let (Some(exempt), Some(addr)) = (geo.exempt.as_ref(), addr) {
+            if exempt.is_match_addr(&addr) {
+                return PolicyOutcome::NoMatch;
+            }
+        }
         let asn_denied = !geo.blocked_asns.is_empty()
             && addr.is_some_and(|addr| {
                 lookup_asn_addr(addr)
@@ -1530,6 +1538,11 @@ impl GeoRule {
                 .filter_map(|asn| parse_asn(asn))
                 .collect(),
             block_unknown: cfg.block_unknown,
+            exempt: if cfg.exempt_ips.is_empty() {
+                None
+            } else {
+                Some(shared_ip_rules(&cfg.exempt_ips))
+            },
             challenge: matches!(
                 cfg.action,
                 CacheWafAction::Challenge | CacheWafAction::JsChallenge
@@ -1837,6 +1850,10 @@ enum RateAction {
 /// the control plane sent them in (priority ascending) and the first
 /// enforcing rule to trip stops the request.
 struct CompiledRateRule {
+    /// None counts requests; Some counts matching upstream statuses.
+    response_status_codes: Option<Vec<u16>>,
+    /// Precomputed identity of the response counting configuration.
+    response_config_fingerprint: Option<String>,
     id: String,
     name: String,
     /// Optional inclusion filter; `None` applies to every request.
@@ -1854,8 +1871,12 @@ impl CompiledRateRule {
     /// Compiles one control-plane rule; `None` when disabled, unenforceable
     /// (zero threshold or period, unsupported characteristic, allow action)
     /// or carrying an expression that fails to parse.
-    fn build(rule: &CacheRateLimitRule) -> Option<Self> {
-        if !rule.enabled || rule.threshold == 0 || rule.period_seconds == 0 {
+    fn build(
+        rule: &CacheRateLimitRule,
+        ip_groups: &HashMap<String, Vec<String>>,
+    ) -> Option<Self> {
+        if !rule.is_enabled() || rule.threshold == 0 || rule.period_seconds == 0
+        {
             return None;
         }
         let mut chars = Vec::with_capacity(rule.characteristics.len());
@@ -1926,7 +1947,10 @@ impl CompiledRateRule {
         let expression = if rule.expression.trim().is_empty() {
             None
         } else {
-            match parse_expression(&rule.expression) {
+            match parse_expression(&rule.expression).and_then(|mut expr| {
+                expr.resolve_ip_groups(ip_groups)?;
+                Ok(expr)
+            }) {
                 Ok(expr) => Some(expr),
                 Err(e) => {
                     debug!(
@@ -1941,7 +1965,12 @@ impl CompiledRateRule {
         let exception = if rule.exception_expression.trim().is_empty() {
             None
         } else {
-            match parse_expression(&rule.exception_expression) {
+            match parse_expression(&rule.exception_expression).and_then(
+                |mut expr| {
+                    expr.resolve_ip_groups(ip_groups)?;
+                    Ok(expr)
+                },
+            ) {
                 Ok(expr) => Some(expr),
                 Err(e) => {
                     debug!(
@@ -1965,7 +1994,64 @@ impl CompiledRateRule {
             // Basic auth is not a rate limit outcome.
             CacheWafAction::BasicAuth => return None,
         };
+        let response_status_codes = match rule.counting_mode {
+            0 => None,
+            1 => {
+                if rule.response_status_codes.is_empty()
+                    || rule
+                        .response_status_codes
+                        .iter()
+                        .any(|code| !(200..=599).contains(code))
+                    || action == RateAction::Allow
+                {
+                    warn!(
+                        rule = %rule.id,
+                        "invalid response rate limit configuration; rule ignored"
+                    );
+                    return None;
+                }
+
+                let mut codes: Vec<u16> = rule
+                    .response_status_codes
+                    .iter()
+                    .map(|code| *code as u16)
+                    .collect();
+
+                codes.sort_unstable();
+                codes.dedup();
+                Some(codes)
+            },
+            unknown => {
+                warn!(
+                    rule = %rule.id,
+                    counting_mode = unknown,
+                    "unknown rate limit counting mode; rule ignored"
+                );
+                return None;
+            },
+        };
+
+        let response_config_fingerprint =
+            response_status_codes.as_ref().map(|codes| {
+                let mut digest = RateKeyDigest::new();
+
+                digest.push("response");
+                digest.push(&format!("{codes:?}"));
+                digest.push(&rule.period_seconds.to_string());
+                digest.push(&rule.threshold.to_string());
+                digest.push(&rule.mitigation_timeout_seconds.to_string());
+                digest.push(&format!("{action:?}"));
+                digest.push(&rule.expression);
+                digest.push(&rule.exception_expression);
+                digest.push(&format!("{:?}", rule.characteristics));
+                digest.push(&format!("{:?}", rule.characteristic_params));
+
+                format!("{:032x}", digest.finish().0)
+            });
+
         Some(Self {
+            response_status_codes,
+            response_config_fingerprint,
             id: rule.id.clone(),
             name: rule.name.clone(),
             expression,
@@ -1993,6 +2079,14 @@ impl CompiledRateRule {
     ) -> RateKey {
         let mut digest = RateKeyDigest::new();
         digest.push(&self.id);
+
+        // Request and response counters must not share the same key.
+        // Changing response counting parameters also starts a fresh counter.
+        if let Some(fingerprint) = &self.response_config_fingerprint {
+            digest.push("response");
+            digest.push(fingerprint);
+        }
+
         self.key_parts(request_data, host, asn, |part| digest.push(part));
         digest.finish()
     }
@@ -2104,10 +2198,16 @@ fn rate_tripped(rule: &CompiledRateRule, retry_after: u64) -> RateTripped {
     RateTripped {
         rule_id: rule.id.clone(),
         rule_name: rule.name.clone(),
-        detail: format!(
-            "rate limit rule '{}' exceeded {} requests per {}s",
-            rule.name, rule.threshold, rule.period_secs
-        ),
+        detail: match &rule.response_status_codes {
+            Some(codes) => format!(
+                "rate limit rule '{}' exceeded {} responses with HTTP statuses {:?} per {}s",
+                rule.name, rule.threshold, codes, rule.period_secs
+            ),
+            None => format!(
+                "rate limit rule '{}' exceeded {} requests per {}s",
+                rule.name, rule.threshold, rule.period_secs
+            ),
+        },
         challenge: rule.action == RateAction::Challenge,
         retry_after,
     }
@@ -2126,6 +2226,8 @@ struct RateTripped {
 
 /// What rate limiting decided for one request.
 struct RateOutcome {
+    /// Rules whose counters depend on the upstream response.
+    pending_response: Vec<PendingResponseRate>,
     /// First enforcing rule that tripped: the request must be stopped.
     deny: Option<RateTripped>,
     /// Log-only rules that tripped: recorded as events only.
@@ -2187,7 +2289,132 @@ struct RateCounters {
     uncounted: AtomicU64,
 }
 
+/// Per-request plugin-state key for response rate limiting.
+const RESPONSE_RATE_STATE_KEY: &str = "wafred.response_rate";
+
+/// Request metadata retained only for response rate accounting.
+/// Do not retain request bodies or unrelated headers.
+struct PendingResponseRates {
+    site_id: String,
+    request_id: String,
+    host: String,
+    client_ip: String,
+    method: String,
+    scheme: String,
+    protocol: String,
+    path: String,
+    query: String,
+    user_agent: String,
+    country_code: String,
+    rules: Vec<PendingResponseRate>,
+}
+
+/// Response accounting prepared during request evaluation.
+struct PendingResponseRate {
+    key: RateKey,
+    rule_id: String,
+    rule_name: String,
+    action: RateAction,
+    status_codes: Vec<u16>,
+    period_secs: u64,
+    threshold: u32,
+    mitigation_secs: u64,
+}
+
 impl RateCounters {
+    /// Check response-based mitigation without counting the request.
+    fn response_mitigation(
+        &self,
+        key: RateKey,
+        rule: &CompiledRateRule,
+        now: u64,
+    ) -> Option<u64> {
+        let entry = self.map.get(&key)?;
+
+        if now < entry.blocked_until {
+            return Some(entry.blocked_until - now);
+        }
+
+        // With no explicit mitigation timeout, enforce until the
+        // counting window expires.
+        if rule.mitigation_secs == 0
+            && entry.window == now / rule.period_secs
+            && entry.count > rule.threshold
+        {
+            return Some((entry.window + 1) * rule.period_secs - now);
+        }
+
+        None
+    }
+
+    /// Count one eligible upstream response.
+    /// Returns true when this response activates mitigation.
+    fn count_response(
+        &self,
+        pending: &PendingResponseRate,
+        status: u16,
+        now: u64,
+    ) -> bool {
+        if !pending.status_codes.contains(&status) {
+            return false;
+        }
+
+        let window = now / pending.period_secs;
+
+        let mut entry = match self.map.get_mut(&pending.key) {
+            Some(entry) => entry,
+            None => {
+                if !self.admit(now) {
+                    return false;
+                }
+
+                self.map.entry(pending.key).or_insert(RateCounter {
+                    window,
+                    count: 0,
+                    blocked_until: 0,
+                    expires_at: 0,
+                })
+            },
+        };
+
+        // In-flight responses arriving during mitigation must not
+        // continually extend the mitigation timeout.
+        if now < entry.blocked_until {
+            return false;
+        }
+
+        if entry.window != window {
+            entry.window = window;
+            entry.count = 0;
+            entry.blocked_until = 0;
+        } else if entry.blocked_until != 0 {
+            // A timed mitigation has expired within the same window.
+            // Start a fresh counting cycle.
+            entry.count = 0;
+            entry.blocked_until = 0;
+        }
+
+        let previous = entry.count;
+
+        entry.count = entry.count.saturating_add(1);
+        entry.expires_at = (window + 1) * pending.period_secs;
+
+        if entry.count <= pending.threshold {
+            return false;
+        }
+
+        if pending.mitigation_secs > 0 {
+            entry.blocked_until = now + pending.mitigation_secs;
+            entry.expires_at = entry.expires_at.max(entry.blocked_until);
+        }
+
+        if pending.mitigation_secs == 0 {
+            entry.blocked_until = (window + 1) * pending.period_secs;
+        }
+
+        previous <= pending.threshold
+    }
+
     fn len(&self) -> usize {
         self.map.len()
     }
@@ -2288,12 +2515,15 @@ struct RateLimitPolicy {
 }
 
 impl RateLimitPolicy {
-    fn build(site_rules: &CacheSiteRules) -> Self {
+    fn build(
+        site_rules: &CacheSiteRules,
+        ip_groups: &HashMap<String, Vec<String>>,
+    ) -> Self {
         Self {
             rules: site_rules
                 .rate_limit_rules
                 .iter()
-                .filter_map(CompiledRateRule::build)
+                .filter_map(|rule| CompiledRateRule::build(rule, ip_groups))
                 .collect(),
             last_gc_sweep: AtomicU64::new(0),
         }
@@ -2311,6 +2541,7 @@ impl RateLimitPolicy {
         client_addr: Option<IpAddr>,
     ) -> RateOutcome {
         let mut logged = Vec::new();
+        let mut pending_response = Vec::new();
         if self.rules.is_empty() {
             // A site whose rate-limit rules were removed (or that was
             // deleted) leaves its counters behind, and this early return is
@@ -2321,7 +2552,11 @@ impl RateLimitPolicy {
             if counters.len() > 1024 {
                 counters.sweep_expired(unix_now());
             }
-            return RateOutcome { deny: None, logged };
+            return RateOutcome {
+                pending_response,
+                deny: None,
+                logged,
+            };
         }
         let now = unix_now();
         let asn = if self.rules.iter().any(|r| r.chars.contains(&RateChar::Asn))
@@ -2358,7 +2593,11 @@ impl RateLimitPolicy {
             if rule.action == RateAction::Allow {
                 // This rule is an explicit exception; stop evaluating the
                 // remaining rate-limit rules and do not create a counter.
-                return RateOutcome { deny: None, logged };
+                return RateOutcome {
+                    pending_response,
+                    deny: None,
+                    logged,
+                };
             }
             // A client holding a valid clearance already solved a challenge;
             // challenge rules neither count nor stop it.
@@ -2393,6 +2632,43 @@ impl RateLimitPolicy {
             {
                 counters.sweep_expired(now);
             }
+            // Response-based rules check existing mitigation now,
+            // but defer counting until an upstream status is received.
+            if let Some(codes) = &rule.response_status_codes {
+                if let Some(retry_after) =
+                    counters.response_mitigation(key, rule, now)
+                {
+                    let tripped = rate_tripped(rule, retry_after);
+
+                    match rule.action {
+                        RateAction::Log => logged.push(tripped),
+                        RateAction::Allow => {},
+                        _ => {
+                            return RateOutcome {
+                                pending_response,
+                                deny: Some(tripped),
+                                logged,
+                            };
+                        },
+                    }
+
+                    continue;
+                }
+
+                pending_response.push(PendingResponseRate {
+                    key,
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    action: rule.action,
+                    status_codes: codes.clone(),
+                    period_secs: rule.period_secs,
+                    threshold: rule.threshold,
+                    mitigation_secs: rule.mitigation_secs,
+                });
+
+                continue;
+            }
+
             let window = now / rule.period_secs;
             // A key already in the table is always counted; only a new one
             // has to be admitted, and that happens with no shard lock held
@@ -2435,6 +2711,7 @@ impl RateLimitPolicy {
                     RateAction::Allow => {},
                     _ => {
                         return RateOutcome {
+                            pending_response,
                             deny: Some(tripped),
                             logged,
                         };
@@ -2456,6 +2733,7 @@ impl RateLimitPolicy {
                     RateAction::Allow => {},
                     _ => {
                         return RateOutcome {
+                            pending_response,
                             deny: Some(tripped),
                             logged,
                         };
@@ -2463,7 +2741,11 @@ impl RateLimitPolicy {
                 }
             }
         }
-        RateOutcome { deny: None, logged }
+        RateOutcome {
+            pending_response,
+            deny: None,
+            logged,
+        }
     }
 }
 
@@ -2927,8 +3209,8 @@ impl LogBodyPrefix {
         }
         let after = self.body.as_ref().map_or(0, Vec::len);
         if after > before {
-            pingwaf_profiler::add_memory(
-                pingwaf_profiler::Module::Log,
+            wafred_profiler::add_memory(
+                wafred_profiler::Module::Log,
                 (after - before) as i64,
             );
         }
@@ -2942,8 +3224,8 @@ impl LogBodyPrefix {
             buf.truncate(self.limit);
             self.truncated = true;
             if removed > 0 {
-                pingwaf_profiler::add_memory(
-                    pingwaf_profiler::Module::Log,
+                wafred_profiler::add_memory(
+                    wafred_profiler::Module::Log,
                     -(removed as i64),
                 );
             }
@@ -2953,8 +3235,8 @@ impl LogBodyPrefix {
         // `Drop` still runs on the remaining value).
         let held = self.body.as_ref().map_or(0, Vec::len);
         if held > 0 {
-            pingwaf_profiler::add_memory(
-                pingwaf_profiler::Module::Log,
+            wafred_profiler::add_memory(
+                wafred_profiler::Module::Log,
                 -(held as i64),
             );
         }
@@ -2968,8 +3250,8 @@ impl Drop for LogBodyPrefix {
         // has to give its bytes back to the module gauge.
         let held = self.body.as_ref().map_or(0, Vec::len);
         if held > 0 {
-            pingwaf_profiler::add_memory(
-                pingwaf_profiler::Module::Log,
+            wafred_profiler::add_memory(
+                wafred_profiler::Module::Log,
                 -(held as i64),
             );
         }
@@ -3713,7 +3995,7 @@ pub(crate) fn emit_challenge_access(
 /// generated, so a visitor (or the site owner reading a report) can tell a
 /// WAFred block from an upstream 403 that happens to carry the same status
 /// code. Mirrors Cloudflare's `cf-mitigated`.
-const MITIGATED_HEADER: &str = "x-pingwaf-mitigated";
+const MITIGATED_HEADER: &str = "x-wafred-mitigated";
 
 /// Adds the mitigation marker to a response the WAF itself produced.
 ///
@@ -4031,7 +4313,7 @@ fn parse_monitor_stacks(names: &[String]) -> StackSet {
 /// warning (the rule may have been removed from the engine since the setting
 /// was written).
 fn parse_monitor_managed_rules(names: &[String]) -> HashSet<String> {
-    let known = pingwaf_waf::MANAGED_RULE_IDS
+    let known = wafred_waf::MANAGED_RULE_IDS
         .iter()
         .copied()
         .collect::<HashSet<&str>>();
@@ -4048,8 +4330,22 @@ fn parse_monitor_managed_rules(names: &[String]) -> HashSet<String> {
         .collect()
 }
 
+/// Build the immutable named-IP-group lookup for one site configuration.
+fn site_ip_group_map(
+    site_rules: &CacheSiteRules,
+) -> HashMap<String, Vec<String>> {
+    site_rules
+        .ip_groups
+        .iter()
+        .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+        .collect()
+}
+
 /// Build a [`WafEngine`] from control-plane site WAF config.
-fn build_site_engine(cfg: &CacheWafConfig) -> WafEngine {
+fn build_site_engine(
+    cfg: &CacheWafConfig,
+    ip_groups: &HashMap<String, Vec<String>>,
+) -> WafEngine {
     let mode = match cfg.mode {
         CacheWafMode::Off => WafMode::Off,
         CacheWafMode::Monitor => WafMode::Monitor,
@@ -4106,13 +4402,14 @@ fn build_site_engine(cfg: &CacheWafConfig) -> WafEngine {
                     return None;
                 },
             };
-            match CompiledRule::compile(
+            match CompiledRule::compile_with_ip_groups(
                 Arc::clone(&r.id),
                 Arc::clone(&r.name),
                 &r.expression,
                 action,
                 r.severity as u8,
                 r.tags.clone(),
+                ip_groups,
             ) {
                 Ok(rule) => Some(rule),
                 Err(err) => {
@@ -4164,7 +4461,7 @@ fn build_site_engine(cfg: &CacheWafConfig) -> WafEngine {
         rules,
         enable_managed_rules: true,
         fast_path_block_on_critical: true,
-        inspection_deadline: pingwaf_waf::engine::DEFAULT_INSPECTION_DEADLINE,
+        inspection_deadline: wafred_waf::engine::DEFAULT_INSPECTION_DEADLINE,
     };
     WafEngine::new(&engine_config)
 }
@@ -4343,6 +4640,53 @@ impl WafPlugin {
         } else {
             None
         }
+    }
+
+    /// Record threshold detection without counting the request twice
+    /// or claiming that the triggering response was mitigated.
+    fn log_response_rate_event(
+        pending: &PendingResponseRates,
+        rule: &PendingResponseRate,
+        status: u16,
+        user_identity: &str,
+    ) {
+        let Some(agent) = WafredAgent::instance() else {
+            return;
+        };
+
+        mark_waf_triggered(&pending.request_id);
+
+        agent.log_security_event(SecurityEvent {
+            site_id: pending.site_id.clone(),
+            request_id: pending.request_id.clone(),
+            client_ip: pending.client_ip.clone(),
+            method: pending.method.clone(),
+            scheme: pending.scheme.clone(),
+            protocol: pending.protocol.clone(),
+            host: pending.host.clone(),
+            path: pending.path.clone(),
+            query_string: pending.query.clone(),
+            rule_id: rule.rule_id.clone(),
+            enforced_rule_id: String::new(),
+            rule_name: rule.rule_name.clone(),
+            event_type: "rate_limit".to_string(),
+            action: action_str(&WafAction::Monitor).to_string(),
+            score: 0,
+            details: format!(
+                "response rate limit threshold exceeded;                  HTTP status={}; count={}; threshold={};                  period={}s; configured_action={:?};                  mitigation_timeout={}s",
+                status,
+                rule.threshold.saturating_add(1),
+                rule.threshold,
+                rule.period_secs,
+                rule.action,
+                rule.mitigation_secs,
+            ),
+            response_status: status.into(),
+            user_agent: pending.user_agent.clone(),
+            country_code: pending.country_code.clone(),
+            matched_tags: vec![rule.rule_id.clone()],
+            user_identity: user_identity.to_string(),
+        });
     }
 
     /// Ship a security event to the control plane (best effort, non-blocking).
@@ -5046,7 +5390,7 @@ impl TryFrom<&PluginConf> for WafPlugin {
             get_int_conf_or_default(
                 value,
                 "pow_max_difficulty",
-                i64::from(pingwaf_challenge::DEFAULT_MAX_DIFFICULTY),
+                i64::from(wafred_challenge::DEFAULT_MAX_DIFFICULTY),
             )
             .clamp(0, i64::from(u32::MAX)) as u32,
             get_int_conf_or_default(
@@ -5113,7 +5457,7 @@ impl TryFrom<&PluginConf> for WafPlugin {
             enable_managed_rules: true,
             fast_path_block_on_critical: true,
             inspection_deadline:
-                pingwaf_waf::engine::DEFAULT_INSPECTION_DEADLINE,
+                wafred_waf::engine::DEFAULT_INSPECTION_DEADLINE,
         };
 
         Ok(Self {
@@ -5171,10 +5515,10 @@ impl Plugin for WafPlugin {
             return Ok(RequestPluginResult::Skipped);
         }
         // The clearance endpoint is served by the challenge plugin. A rule
-        // that matches every path (or `/_pingwaf/...`) must not challenge the
+        // that matches every path (or `/_wafred/...`) must not challenge the
         // verification POST itself — that turns the challenge page into a
         // loop with no way to obtain a cookie. Exact path and method only, so
-        // `/_pingwaf/challenge/verify/../admin` is not exempted.
+        // `/_wafred/challenge/verify/../admin` is not exempted.
         if session.req_header().method == http::Method::POST
             && session.req_header().uri.path() == VERIFY_ENDPOINT
         {
@@ -5184,12 +5528,12 @@ impl Plugin for WafPlugin {
         // *after* this plugin in the chain — so a rule that matched them would
         // answer the login page with a block page, and the visitor would have
         // no way in at all. Found by driving the flow: a burst of sign-ins
-        // tripped a rule and every subsequent visit to `/_pingwaf/login`
+        // tripped a rule and every subsequent visit to `/_wafred/login`
         // returned 403 "Request Blocked" until the IP was unblocked by hand.
         //
         // Only the endpoints themselves are skipped, and only when the chain
         // actually carries the plugin that serves them. A prefix test would
-        // hand `/_pingwaf/<anything>` — including `/_pingwaf/../admin`, which
+        // hand `/_wafred/<anything>` — including `/_wafred/../admin`, which
         // most origins normalise back — to the upstream with no rule
         // evaluation at all, on every site, whether or not it has a login page.
         // That is a way *around* the WAF, which is the opposite of what a
@@ -5203,11 +5547,11 @@ impl Plugin for WafPlugin {
         {
             return Ok(RequestPluginResult::Skipped);
         }
-        // Method attribution (see pingwaf-profiler): the timer books the
+        // Method attribution (see wafred-profiler): the timer books the
         // `waf` module row as well, so there is no second timer to keep in
         // sync.
-        let _profile = pingwaf_profiler::timed_method(
-            pingwaf_profiler::Method::WafHandleRequest,
+        let _profile = wafred_profiler::timed_method(
+            wafred_profiler::Method::WafHandleRequest,
         );
 
         // ── Extract immutable request facts (all borrowed data is cloned) ──
@@ -5932,6 +6276,42 @@ impl Plugin for WafPlugin {
                 cleared,
                 client_addr,
             );
+            // Carry response-based rules into the upstream response
+            // phase independently of the access logging pipeline.
+            if !outcome.pending_response.is_empty() {
+                let features =
+                    ctx.features.get_or_insert_with(Default::default);
+
+                let states =
+                    features.plugin_state.get_or_insert_with(Default::default);
+
+                states.insert(
+                    RESPONSE_RATE_STATE_KEY,
+                    Box::new(PendingResponseRates {
+                        site_id: site_id.to_string(),
+                        request_id: request_id.to_string(),
+                        host: host.to_string(),
+                        client_ip: request_data.client_ip.clone(),
+                        method: request_data.method.clone(),
+                        scheme: request_data.scheme.clone(),
+                        protocol: request_data.protocol.clone(),
+                        path: request_data.path.clone(),
+                        query: request_data.query.clone(),
+                        user_agent: request_data
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default(),
+                        country_code: request_data
+                            .country_code
+                            .clone()
+                            .unwrap_or_default(),
+                        rules: outcome.pending_response,
+                    }),
+                );
+            }
+
             for tripped in &outcome.logged {
                 let verdict = WafVerdict {
                     action: WafAction::Monitor,
@@ -6007,7 +6387,13 @@ impl Plugin for WafPlugin {
                     // Defense in depth: refuse the client at the edge for the
                     // mitigation window so a repeat offender never reaches
                     // the counters (or the origin) again in that time.
+                    let response_based = rate.rules.iter().any(|rule| {
+                        rule.id == tripped.rule_id
+                            && rule.response_status_codes.is_some()
+                    });
+
                     if !tripped.challenge
+                        && !response_based
                         && let Some(agent) = &agent
                     {
                         agent.block_ip(
@@ -6374,13 +6760,12 @@ impl Plugin for WafPlugin {
         };
         // Body staging is the one WAF stage that can hold megabytes per
         // in-flight request, so it gets its own module and method row.
-        let _body_timer = pingwaf_profiler::timed_method(
-            pingwaf_profiler::Method::WafBodyRead,
-        );
+        let _body_timer =
+            wafred_profiler::timed_method(wafred_profiler::Method::WafBodyRead);
         let staged_bytes =
             entry.buffer.len() + body.as_ref().map_or(0, |chunk| chunk.len());
-        let _body_memory = pingwaf_profiler::track_method_memory(
-            pingwaf_profiler::Method::WafBodyRead,
+        let _body_memory = wafred_profiler::track_method_memory(
+            wafred_profiler::Method::WafBodyRead,
             staged_bytes as u64,
         );
         // Fail-open deadline: while still withholding bytes, an entry past
@@ -6686,6 +7071,59 @@ impl Plugin for WafPlugin {
         Ok(None)
     }
 
+    fn handle_upstream_response(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Ctx,
+        upstream_response: &mut ResponseHeader,
+    ) -> pingora::Result<ResponsePluginResult> {
+        let status = upstream_response.status.as_u16();
+
+        // Informational responses are not final responses.
+        if status < 200 {
+            return Ok(ResponsePluginResult::Unchanged);
+        }
+
+        // Consume the pending state exactly once. Requests served
+        // locally or from cache do not require response accounting.
+        let pending = ctx
+            .features
+            .as_mut()
+            .and_then(|features| features.plugin_state.as_mut())
+            .and_then(|states| states.remove(RESPONSE_RATE_STATE_KEY))
+            .and_then(|state| state.downcast::<PendingResponseRates>().ok());
+
+        let Some(pending) = pending else {
+            return Ok(ResponsePluginResult::Unchanged);
+        };
+
+        let now = unix_now();
+
+        for rule in &pending.rules {
+            if self.rate_counters.count_response(rule, status, now) {
+                debug!(
+                    rule_id = %rule.rule_id,
+                    status = status,
+                    threshold = rule.threshold,
+                    period_secs = rule.period_secs,
+                    mitigation_secs = rule.mitigation_secs,
+                    "response rate limit threshold exceeded"
+                );
+
+                Self::log_response_rate_event(
+                    &pending,
+                    rule,
+                    status,
+                    ctx.state.user_identity.as_deref().unwrap_or_default(),
+                );
+            }
+        }
+
+        // Return the original upstream response unchanged.
+        // Mitigation is evaluated on subsequent requests.
+        Ok(ResponsePluginResult::Unchanged)
+    }
+
     async fn handle_response(
         &self,
         session: &mut Session,
@@ -6879,14 +7317,14 @@ pub(crate) mod tests {
     use pingap_core::PluginStep;
     use pingap_util::base64_encode;
     use pingora::proxy::Session;
-    use pingwaf_agent::cache::RuleCache;
-    use pingwaf_agent::cache::WafRule;
-    use pingwaf_agent::client::ControlPlaneClient;
-    use pingwaf_agent::config::AgentConfig;
-    use pingwaf_agent::heartbeat::MetricsCollector;
-    use pingwaf_challenge::ClearanceLevel;
-    use pingwaf_proto::control_plane as proto;
     use tokio_test::io::Builder;
+    use wafred_agent::cache::RuleCache;
+    use wafred_agent::cache::WafRule;
+    use wafred_agent::client::ControlPlaneClient;
+    use wafred_agent::config::AgentConfig;
+    use wafred_agent::heartbeat::MetricsCollector;
+    use wafred_challenge::ClearanceLevel;
+    use wafred_proto::control_plane as proto;
 
     #[test]
     fn path_restrictions_use_canonical_paths_and_enforce_thresholds() {
@@ -7196,9 +7634,10 @@ ml_threshold = 0.75
             site_id: "site-1".into(),
             domain: "example.com".into(),
             alternate_domains: Vec::new(),
-            status: pingwaf_agent::cache::SiteStatus::Active,
+            status: wafred_agent::cache::SiteStatus::Active,
             downstream_timeout_secs: 60,
             waf_config: waf,
+            ip_groups: Vec::new(),
             rate_limit_rules: Vec::new(),
             ip_access_rules: Vec::new(),
             geo_config: None,
@@ -7213,7 +7652,7 @@ ml_threshold = 0.75
             basic_auth: None,
             observation_mode: false,
             cache_settings: None,
-            proxy_trust: pingwaf_agent::cache::ProxyTrustConfig {
+            proxy_trust: wafred_agent::cache::ProxyTrustConfig {
                 enabled: false,
                 header: String::new(),
                 last_hop_only: true,
@@ -7261,10 +7700,14 @@ ml_threshold = 0.75
         // on it proves the site switch reached the engine level knob.
         let query =
             r#"tpl=${"freemarker.template.utility.Execute"?new()("id")}"#;
-        let plain =
-            build_site_engine(&cache_waf_config(false, Vec::new(), Vec::new()));
-        let advanced =
-            build_site_engine(&cache_waf_config(true, Vec::new(), Vec::new()));
+        let plain = build_site_engine(
+            &cache_waf_config(false, Vec::new(), Vec::new()),
+            &HashMap::new(),
+        );
+        let advanced = build_site_engine(
+            &cache_waf_config(true, Vec::new(), Vec::new()),
+            &HashMap::new(),
+        );
         assert_ne!(
             plain.inspect(&probe(query)).action,
             WafAction::Block,
@@ -7282,8 +7725,10 @@ ml_threshold = 0.75
         r.headers
             .retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent"));
         r.headers.push(("User-Agent".into(), "sqlmap/1.7".into()));
-        let enforcing =
-            build_site_engine(&cache_waf_config(false, Vec::new(), Vec::new()));
+        let enforcing = build_site_engine(
+            &cache_waf_config(false, Vec::new(), Vec::new()),
+            &HashMap::new(),
+        );
         assert_eq!(enforcing.inspect(&r).action, WafAction::Block);
 
         let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
@@ -7293,6 +7738,27 @@ ml_threshold = 0.75
         let v = downgraded.inspect(&r);
         assert_eq!(v.action, WafAction::Monitor, "details: {}", v.details);
         assert!(v.matched_rules.contains(&"WAFRED-1010".to_string()));
+    }
+
+    /// The site-level posture reaches the plugin: a row with `mode=monitor`
+    /// selects the site engine and its mode, while a site without a posture
+    /// row falls back to the plugin-level base engine (whose generated config
+    /// states the documented monitor default, not the old fail-closed block).
+    #[test]
+    fn site_level_mode_reaches_the_engine() {
+        let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
+        cfg.mode = CacheWafMode::Monitor;
+        cfg.custom_rules =
+            vec![custom_rule("block-it", CacheWafMode::Block, "blocked")];
+        let rules = site_rules(Some(cfg));
+        let ctx = SiteContext::build(&rules);
+        assert_eq!(ctx.waf_mode, Some(CacheWafMode::Monitor));
+        assert!(matches!(ctx.choice(&rules), EngineChoice::Site(_)));
+
+        let no_posture = site_rules(None);
+        let base = SiteContext::build(&no_posture);
+        assert_eq!(base.waf_mode, None);
+        assert!(matches!(base.choice(&no_posture), EngineChoice::Base));
     }
 
     fn custom_rule(id: &str, mode: CacheWafMode, needle: &str) -> WafRule {
@@ -7315,6 +7781,27 @@ ml_threshold = 0.75
     /// Old agents or restored backups can still carry `allow + off`; dropping
     /// it would silently turn the whitelist back into a block.
     #[test]
+    fn site_custom_waf_rule_can_reference_named_ip_group() {
+        let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
+        let mut rule =
+            custom_rule("trusted-only", CacheWafMode::Block, "unused");
+        rule.expression =
+            r#"ip.src in ip.src.group("trusted_networks")"#.to_string();
+        cfg.custom_rules = vec![rule];
+        let groups = HashMap::from([(
+            "trusted_networks".to_string(),
+            vec!["203.0.113.0/24".to_string()],
+        )]);
+
+        let engine = build_site_engine(&cfg, &groups);
+        assert_eq!(
+            engine.inspect(&probe("/")).action,
+            WafAction::Block,
+            "the custom WAF rule should match a member of the named group"
+        );
+    }
+
+    #[test]
     fn legacy_allow_off_still_whitelists() {
         let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
         let mut allow =
@@ -7324,7 +7811,7 @@ ml_threshold = 0.75
             allow,
             custom_rule("block-same", CacheWafMode::Block, "allowmark"),
         ];
-        let engine = build_site_engine(&cfg);
+        let engine = build_site_engine(&cfg, &HashMap::new());
         let verdict = engine.inspect(&probe("?q=allowmark"));
         assert_eq!(verdict.action, WafAction::Pass);
     }
@@ -7337,7 +7824,7 @@ ml_threshold = 0.75
             custom_rule("rule-monitor", CacheWafMode::Monitor, "monmark"),
             custom_rule("rule-block", CacheWafMode::Block, "blkmark"),
         ];
-        let engine = build_site_engine(&cfg);
+        let engine = build_site_engine(&cfg, &HashMap::new());
 
         // Off rule: its payload must not match — no rule id in the verdict
         // and no enforcement outcome.
@@ -7528,11 +8015,10 @@ ml_threshold = 0.75
 
     #[test]
     fn site_engine_monitor_categories_downgrade_to_monitor() {
-        let engine = build_site_engine(&cache_waf_config(
-            false,
-            vec!["sqli".into()],
-            Vec::new(),
-        ));
+        let engine = build_site_engine(
+            &cache_waf_config(false, vec!["sqli".into()], Vec::new()),
+            &HashMap::new(),
+        );
         let v = engine.inspect(&probe("id=1' OR 1=1 --"));
         assert_eq!(v.action, WafAction::Monitor, "details: {}", v.details);
     }
@@ -7631,7 +8117,7 @@ advanced_mode = true
         resp.headers.as_ref().and_then(|headers| {
             headers
                 .iter()
-                .find(|(name, _)| name.as_str() == "x-pingwaf-mitigated")
+                .find(|(name, _)| name.as_str() == "x-wafred-mitigated")
                 .map(|(_, value)| {
                     value.to_str().unwrap_or_default().to_string()
                 })
@@ -7717,14 +8203,14 @@ advanced_mode = true
             let headers = response.headers.as_ref().expect("headers");
             let marker_values: Vec<&str> = headers
                 .iter()
-                .filter(|(name, _)| name.as_str() == "x-pingwaf-mitigated")
+                .filter(|(name, _)| name.as_str() == "x-wafred-mitigated")
                 .map(|(_, value)| value.to_str().unwrap_or_default())
                 .collect();
             // Exactly one marker, and never a rule identifier in it.
             assert_eq!(marker_values.len(), 1);
             let value = marker_values[0];
             assert!(matches!(value, "block" | "challenge"), "{value}");
-            assert!(!value.contains("PINGWAF"), "{value}");
+            assert!(!value.contains("WAFRED"), "{value}");
             assert!(!value.contains("1002"), "{value}");
         }
     }
@@ -7740,7 +8226,7 @@ advanced_mode = true
             .as_ref()
             .expect("headers")
             .iter()
-            .filter(|(name, _)| name.as_str() == "x-pingwaf-mitigated")
+            .filter(|(name, _)| name.as_str() == "x-wafred-mitigated")
             .count();
         assert_eq!(markers, 1);
     }
@@ -7881,7 +8367,7 @@ inspect_body = true"###,
     /// The visitor-auth pages are skipped by the WAF, whatever any rule says.
     ///
     /// Regression: the visitor plugin runs *after* this one, so a rule that
-    /// matched `/_pingwaf/login` answered the site's own front door with a
+    /// matched `/_wafred/login` answered the site's own front door with a
     /// block page. Found by driving the flow against a live deployment — a
     /// burst of sign-ins tripped a rule and every later visit to the login
     /// page returned 403 until the IP was unblocked by hand, which is a
@@ -7921,16 +8407,16 @@ inspect_body = true"###,
         }
 
         // Nothing else under the prefix is skipped. A prefix test would hand
-        // `/_pingwaf/anything` — and `/_pingwaf/../admin`, which most origins
+        // `/_wafred/anything` — and `/_wafred/../admin`, which most origins
         // normalise back — to the upstream with no rule evaluation, on every
         // site. Found by driving the login flow against a live deployment: on a
-        // site with no login page, `/_pingwaf/anything` reached the origin
+        // site with no login page, `/_wafred/anything` reached the origin
         // while `/.env` was still blocked.
         for path in [
-            "/_pingwaf/anything",
-            "/_pingwaf/../admin",
-            "/_pingwaf/",
-            "/_pingwaf",
+            "/_wafred/anything",
+            "/_wafred/../admin",
+            "/_wafred/",
+            "/_wafred",
         ] {
             let input_header =
                 format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -8196,6 +8682,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8218,6 +8705,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 ..Default::default()
             })
@@ -8266,6 +8754,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8289,6 +8778,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 ..Default::default()
             })
@@ -8358,6 +8848,7 @@ inspect_body = true"###,
         _agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8395,6 +8886,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 ..Default::default()
             })
@@ -8520,6 +9012,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8532,6 +9027,7 @@ inspect_body = true"###,
                         config_hash: "hash-1".to_string(),
                         ip_access_rules: vec![
                             proto::IpAccessRule {
+                                group_key: String::new(),
                                 id: "allow-office".to_string(),
                                 name: "office egress".to_string(),
                                 ip_ranges: vec!["10.1.1.1".to_string()],
@@ -8544,6 +9040,7 @@ inspect_body = true"###,
                                     as i32,
                             },
                             proto::IpAccessRule {
+                                group_key: String::new(),
                                 id: "block-all".to_string(),
                                 name: "block everything else".to_string(),
                                 ip_ranges: vec!["0.0.0.0/0".to_string()],
@@ -8563,6 +9060,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -8583,6 +9081,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8594,6 +9095,7 @@ inspect_body = true"###,
                         site_id: "site-1".to_string(),
                         config_hash: "hash-1".to_string(),
                         ip_access_rules: vec![proto::IpAccessRule {
+                            group_key: String::new(),
                             id: "block-all".to_string(),
                             name: "block everything".to_string(),
                             ip_ranges: vec!["0.0.0.0/0".to_string()],
@@ -8611,6 +9113,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -8874,6 +9377,9 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -8891,6 +9397,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -9174,6 +9681,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -9203,6 +9713,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash,
                 updated_at: None,
@@ -9233,7 +9744,7 @@ inspect_body = true"###,
 
     /// The access-log request facts an early-answer path must still carry.
     fn assert_access_request_facts(
-        entry: &pingwaf_agent::client::LogEntry,
+        entry: &wafred_agent::client::LogEntry,
         client_ip: &str,
     ) {
         assert_eq!("GET", entry.method);
@@ -9368,6 +9879,7 @@ inspect_body = true"###,
             .rule
             .iter()
             .map(|(network, action)| proto::IpAccessRule {
+                group_key: String::new(),
                 id: "rule-1".to_string(),
                 name: "example".to_string(),
                 ip_ranges: vec![(*network).to_string()],
@@ -9386,6 +9898,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -9424,6 +9939,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash,
                 updated_at: None,
@@ -9468,7 +9984,7 @@ inspect_body = true"###,
         let gate = BasicAuthGate::build(&CacheBasicAuthConfig {
             enabled: true,
             realm: "Restricted".to_string(),
-            credentials: vec![pingwaf_agent::cache::BasicAuthCredential {
+            credentials: vec![wafred_agent::cache::BasicAuthCredential {
                 username: "alice".to_string(),
                 authorization: base64_encode("alice:pw"),
             }],
@@ -9761,6 +10277,9 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -9776,6 +10295,7 @@ inspect_body = true"###,
                             ..Default::default()
                         }),
                         ip_access_rules: vec![proto::IpAccessRule {
+                            group_key: String::new(),
                             id: "block-crawlers".to_string(),
                             name: "block crawlers".to_string(),
                             ip_ranges: vec!["192.0.2.0/24".to_string()],
@@ -9794,6 +10314,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -9829,6 +10350,9 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -9852,6 +10376,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -10295,6 +10820,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -10322,6 +10850,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -10616,6 +11145,9 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -10643,6 +11175,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -10871,6 +11404,9 @@ inspect_body = true"###,
         mitigation: u32,
     ) -> proto::RateLimitRule {
         proto::RateLimitRule {
+            response_enabled: false,
+            counting_mode: 0,
+            response_status_codes: Vec::new(),
             id: id.to_string(),
             name: format!("rule-{id}"),
             expression: expression.to_string(),
@@ -10895,11 +11431,25 @@ inspect_body = true"###,
         Arc<WafredAgent>,
         tempfile::TempDir,
     ) {
+        install_rate_agent_with_groups(rules, Vec::new()).await
+    }
+
+    async fn install_rate_agent_with_groups(
+        rules: Vec<proto::RateLimitRule>,
+        ip_groups: Vec<proto::IpGroupSnapshot>,
+    ) -> (
+        tokio::sync::MutexGuard<'static, ()>,
+        Arc<WafredAgent>,
+        tempfile::TempDir,
+    ) {
         let installed = install_test_agent().await;
         installed
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -10915,6 +11465,7 @@ inspect_body = true"###,
                             ..Default::default()
                         }),
                         rate_limit_rules: rules,
+                        ip_groups,
                         ..Default::default()
                     }),
                     trust_proxy_headers: false,
@@ -10922,6 +11473,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -10954,6 +11506,475 @@ inspect_body = true"###,
             .unwrap()
     }
 
+    /// Constructs a response-counting rule using the legacy-safe flags.
+    fn response_rate_rule(
+        id: &str,
+        action: proto::WafAction,
+    ) -> proto::RateLimitRule {
+        let mut rule = rate_rule(
+            id,
+            vec![proto::RateLimitCharacteristics::RateLimitCharIp],
+            "",
+            1,
+            action,
+            300,
+        );
+
+        rule.counting_mode = 1;
+        rule.response_status_codes = vec![404];
+        rule.enabled = false;
+        rule.response_enabled = true;
+        rule.period_seconds = 86400;
+
+        rule
+    }
+
+    /// Runs the request phase and optionally delivers upstream responses
+    /// using the same session and request context.
+    async fn run_response_rate_request(
+        plugin: &WafPlugin,
+        client_ip: &str,
+        path: &str,
+        statuses: &[u16],
+    ) -> RequestPluginResult {
+        let input_header =
+            format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+
+        let mock_io = Builder::new().read(input_header.as_bytes()).build();
+
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        ctx.conn.client_ip = Some(client_ip.to_string());
+
+        let result = plugin
+            .handle_request(PluginStep::EarlyRequest, &mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        if result == RequestPluginResult::Continue {
+            for status in statuses {
+                let mut response =
+                    ResponseHeader::build(*status, None).unwrap();
+
+                plugin
+                    .handle_upstream_response(
+                        &mut session,
+                        &mut ctx,
+                        &mut response,
+                    )
+                    .unwrap();
+
+                // Response counting must never change the triggering
+                // upstream response.
+                assert_eq!(response.status.as_u16(), *status);
+            }
+        }
+
+        result
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_request_without_response() {
+        let (_guard, _agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-no-origin",
+                proto::WafAction::Block,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            assert!(
+                run_response_rate_request(&plugin, "203.0.113.20", "/", &[],)
+                    .await
+                    == RequestPluginResult::Continue
+            );
+        }
+
+        assert_eq!(plugin.rate_counters.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_nonmatching_status() {
+        let (_guard, _agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-status",
+                proto::WafAction::Block,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        for status in [200, 301, 403, 500, 503] {
+            assert!(
+                run_response_rate_request(
+                    &plugin,
+                    "203.0.113.21",
+                    "/",
+                    &[status],
+                )
+                .await
+                    == RequestPluginResult::Continue
+            );
+        }
+
+        assert_eq!(plugin.rate_counters.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_threshold_and_block() {
+        let (_guard, agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-block",
+                proto::WafAction::Block,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        // First response reaches the threshold.
+        assert!(
+            run_response_rate_request(&plugin, "203.0.113.22", "/", &[404],)
+                .await
+                == RequestPluginResult::Continue
+        );
+
+        // Second response exceeds the threshold but is not blocked.
+        assert!(
+            run_response_rate_request(&plugin, "203.0.113.22", "/", &[404],)
+                .await
+                == RequestPluginResult::Continue
+        );
+
+        // Detection is reported immediately, without another request.
+        let event = agent.client.pop_log().await.unwrap();
+
+        assert_eq!("rl-response-block", event.waf_rule_id);
+        assert_eq!("monitor", event.waf_action);
+
+        // The next matching request is mitigated.
+        let result =
+            run_response_rate_request(&plugin, "203.0.113.22", "/", &[]).await;
+
+        let RequestPluginResult::Respond(response) = result else {
+            panic!("expected response rate mitigation");
+        };
+
+        assert_eq!(429, response.status.as_u16());
+
+        // A different client remains unaffected.
+        assert!(
+            run_response_rate_request(&plugin, "203.0.113.23", "/", &[200],)
+                .await
+                == RequestPluginResult::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_duplicate_callback() {
+        let (_guard, _agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-duplicate",
+                proto::WafAction::Block,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            run_response_rate_request(
+                &plugin,
+                "203.0.113.24",
+                "/",
+                &[404, 404, 404],
+            )
+            .await
+                == RequestPluginResult::Continue
+        );
+
+        assert_eq!(plugin.rate_counters.len(), 1);
+
+        let count = plugin
+            .rate_counters
+            .map
+            .iter()
+            .next()
+            .unwrap()
+            .value()
+            .count;
+
+        assert_eq!(count, 1);
+
+        // Duplicate callbacks must not activate mitigation.
+        assert!(
+            run_response_rate_request(&plugin, "203.0.113.24", "/", &[],).await
+                == RequestPluginResult::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_informational_response() {
+        let (_guard, _agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-informational",
+                proto::WafAction::Block,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            run_response_rate_request(
+                &plugin,
+                "203.0.113.25",
+                "/",
+                &[100, 103, 404],
+            )
+            .await
+                == RequestPluginResult::Continue
+        );
+
+        assert_eq!(plugin.rate_counters.len(), 1);
+
+        let count = plugin
+            .rate_counters
+            .map
+            .iter()
+            .next()
+            .unwrap()
+            .value()
+            .count;
+
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_log_only() {
+        let (_guard, agent, _dir) =
+            install_rate_agent(vec![response_rate_rule(
+                "rl-response-log",
+                proto::WafAction::Log,
+            )])
+            .await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            assert!(
+                run_response_rate_request(&plugin, "203.0.113.26", "/", &[404],)
+                    .await == RequestPluginResult::Continue
+            );
+        }
+
+        let event = agent.client.pop_log().await.unwrap();
+
+        assert_eq!("rl-response-log", event.waf_rule_id);
+        assert_eq!("monitor", event.waf_action);
+
+        // Log action must never prevent requests reaching the origin.
+        for _ in 0..3 {
+            assert!(
+                run_response_rate_request(&plugin, "203.0.113.26", "/", &[200],)
+                    .await == RequestPluginResult::Continue
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_exception_expression() {
+        let mut rule = response_rate_rule(
+            "rl-response-exception",
+            proto::WafAction::Block,
+        );
+
+        rule.exception_expression =
+            r#"http.request.uri.path eq "/excluded""#.to_string();
+
+        let (_guard, _agent, _dir) = install_rate_agent(vec![rule]).await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            assert!(
+                run_response_rate_request(
+                    &plugin,
+                    "203.0.113.27",
+                    "/excluded",
+                    &[404],
+                )
+                .await
+                    == RequestPluginResult::Continue
+            );
+        }
+
+        assert_eq!(plugin.rate_counters.len(), 0);
+
+        assert!(
+            run_response_rate_request(
+                &plugin,
+                "203.0.113.27",
+                "/other",
+                &[404],
+            )
+            .await
+                == RequestPluginResult::Continue
+        );
+
+        assert_eq!(plugin.rate_counters.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn response_rate_lifecycle_disabled_rule() {
+        let mut rule =
+            response_rate_rule("rl-response-disabled", proto::WafAction::Block);
+
+        rule.response_enabled = false;
+
+        let (_guard, _agent, _dir) = install_rate_agent(vec![rule]).await;
+
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            assert!(
+                run_response_rate_request(&plugin, "203.0.113.28", "/", &[404],)
+                    .await == RequestPluginResult::Continue
+            );
+        }
+
+        assert_eq!(plugin.rate_counters.len(), 0);
+    }
+
+    fn fingerprint_fixture() -> CacheRateLimitRule {
+        serde_json::from_value(serde_json::json!({
+            "id": "rl-fingerprint",
+            "name": "Fingerprint test",
+            "expression": "",
+            "exception_expression": "",
+            "characteristics": ["ip"],
+            "characteristic_params": [],
+            "period_seconds": 60,
+            "threshold": 30,
+            "action": "block",
+            "mitigation_timeout_seconds": 300,
+            "enabled": false,
+            "priority": 100,
+            "counting_mode": 1,
+            "response_enabled": true,
+            "response_status_codes": [403, 404]
+        }))
+        .unwrap()
+    }
+
+    fn response_fingerprint(rule: &CacheRateLimitRule) -> String {
+        CompiledRateRule::build(rule, &HashMap::new())
+            .unwrap()
+            .response_config_fingerprint
+            .unwrap()
+    }
+
+    #[test]
+    fn response_rate_fingerprint_configuration_changes() {
+        let base = fingerprint_fixture();
+        let original = response_fingerprint(&base);
+
+        let mut changed = base.clone();
+        changed.threshold += 1;
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.period_seconds += 1;
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.mitigation_timeout_seconds += 1;
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.response_status_codes.push(405);
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.action = CacheWafAction::Log;
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.expression = r#"http.request.uri.path eq "/test""#.to_string();
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.exception_expression =
+            r#"http.request.uri.path eq "/excluded""#.to_string();
+        assert_ne!(original, response_fingerprint(&changed));
+
+        let mut changed = base.clone();
+        changed.characteristics.push("path".to_string());
+        assert_ne!(original, response_fingerprint(&changed));
+    }
+
+    #[test]
+    fn response_rate_fingerprint_ignores_cosmetic_changes() {
+        let base = fingerprint_fixture();
+        let original = response_fingerprint(&base);
+
+        let mut changed = base.clone();
+        changed.name = "Renamed rule".to_string();
+        changed.priority += 1;
+
+        assert_eq!(original, response_fingerprint(&changed));
+    }
+
+    #[test]
+    fn response_rate_fingerprint_normalises_statuses() {
+        let base = fingerprint_fixture();
+        let original = response_fingerprint(&base);
+
+        let mut changed = base.clone();
+        changed.response_status_codes = vec![404, 403, 404];
+
+        assert_eq!(original, response_fingerprint(&changed));
+    }
+
+    #[test]
+    fn response_rate_fingerprint_request_mode_is_unchanged() {
+        let mut rule = fingerprint_fixture();
+
+        rule.counting_mode = 0;
+        rule.enabled = true;
+        rule.response_enabled = false;
+        rule.response_status_codes.clear();
+
+        let compiled = CompiledRateRule::build(&rule, &HashMap::new()).unwrap();
+
+        assert!(compiled.response_config_fingerprint.is_none());
+    }
+
     /// Above the GC threshold the expired-counter sweep runs at most once per
     /// interval instead of on every request: an attacker rotating unique keys
     /// must not turn each request into an O(N) walk over the whole map.
@@ -10961,6 +11982,8 @@ inspect_body = true"###,
     fn rate_counter_gc_is_throttled_above_the_threshold() {
         let policy = RateLimitPolicy {
             rules: vec![CompiledRateRule {
+                response_status_codes: None,
+                response_config_fingerprint: None,
                 id: "rl-gc".to_string(),
                 name: "gc".to_string(),
                 expression: None,
@@ -11037,6 +12060,8 @@ inspect_body = true"###,
     fn rate_counters_expire_below_the_threshold() {
         let policy = RateLimitPolicy {
             rules: vec![CompiledRateRule {
+                response_status_codes: None,
+                response_config_fingerprint: None,
                 id: "rl-idle".to_string(),
                 name: "idle".to_string(),
                 expression: None,
@@ -11112,6 +12137,9 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -11134,6 +12162,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -11169,6 +12198,9 @@ inspect_body = true"###,
     fn rate_rule_build_filters_unenforceable_rules() {
         let build = |rule: proto::RateLimitRule| {
             CompiledRateRule::build(&CacheRateLimitRule {
+                response_enabled: false,
+                counting_mode: 0,
+                response_status_codes: Vec::new(),
                 id: rule.id,
                 name: rule.name,
                 expression: rule.expression,
@@ -11193,7 +12225,7 @@ inspect_body = true"###,
                 mitigation_timeout_seconds: rule.mitigation_timeout_seconds,
                 enabled: rule.enabled,
                 priority: rule.priority,
-            })
+            }, &HashMap::new())
         };
 
         // Zero threshold or period would never trip (or trip everything).
@@ -11274,6 +12306,8 @@ inspect_body = true"###,
     #[test]
     fn rate_limit_exception_skips_counting() {
         let rule = CompiledRateRule {
+            response_status_codes: None,
+            response_config_fingerprint: None,
             id: "except".to_string(),
             name: "except".to_string(),
             expression: None,
@@ -11310,26 +12344,32 @@ inspect_body = true"###,
     #[test]
     fn rate_rule_build_accepts_parameterized_characteristics() {
         let build = |characteristics: &[&str], params: &[&str]| {
-            CompiledRateRule::build(&CacheRateLimitRule {
-                id: "p".to_string(),
-                name: "rule-p".to_string(),
-                expression: String::new(),
-                exception_expression: String::new(),
-                characteristics: characteristics
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                characteristic_params: params
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                period_seconds: 60,
-                threshold: 10,
-                action: CacheWafAction::Block,
-                mitigation_timeout_seconds: 0,
-                enabled: true,
-                priority: 0,
-            })
+            CompiledRateRule::build(
+                &CacheRateLimitRule {
+                    response_enabled: false,
+                    counting_mode: 0,
+                    response_status_codes: Vec::new(),
+                    id: "p".to_string(),
+                    name: "rule-p".to_string(),
+                    expression: String::new(),
+                    exception_expression: String::new(),
+                    characteristics: characteristics
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    characteristic_params: params
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    period_seconds: 60,
+                    threshold: 10,
+                    action: CacheWafAction::Block,
+                    mitigation_timeout_seconds: 0,
+                    enabled: true,
+                    priority: 0,
+                },
+                &HashMap::new(),
+            )
         };
 
         // Header names are matched case-insensitively, so the stored name is
@@ -11359,6 +12399,8 @@ inspect_body = true"###,
     #[test]
     fn rate_limit_keys_parameterized_characteristics() {
         let rule = CompiledRateRule {
+            response_status_codes: None,
+            response_config_fingerprint: None,
             id: "rl-h".to_string(),
             name: "per-key".to_string(),
             expression: None,
@@ -11440,7 +12482,7 @@ inspect_body = true"###,
         let split = headers(&[
             ("cookie", "app_id=12345; preferences=A=1|B=1"),
             ("cookie", "session_id=98765"),
-            ("cookie", "__pingwaf_clearance=signed-token"),
+            ("cookie", "__wafred_clearance=signed-token"),
         ]);
         let names: Vec<String> = parse_cookies(&split)
             .into_iter()
@@ -11448,17 +12490,17 @@ inspect_body = true"###,
             .collect();
         assert_eq!(
             names,
-            ["app_id", "preferences", "session_id", "__pingwaf_clearance"]
+            ["app_id", "preferences", "session_id", "__wafred_clearance"]
         );
         assert_eq!(clearance_cookie(&split).as_deref(), Some("signed-token"));
 
         // The layout must not matter: one joined field and a clearance in the
         // first field both resolve to the same value.
         let joined =
-            headers(&[("Cookie", "app_id=1; __pingwaf_clearance=t; b=2")]);
+            headers(&[("Cookie", "app_id=1; __wafred_clearance=t; b=2")]);
         assert_eq!(clearance_cookie(&joined).as_deref(), Some("t"));
         let first = headers(&[
-            ("Cookie", "__pingwaf_clearance=t2"),
+            ("Cookie", "__wafred_clearance=t2"),
             ("cookie", "app_id=1"),
         ]);
         assert_eq!(clearance_cookie(&first).as_deref(), Some("t2"));
@@ -11473,6 +12515,8 @@ inspect_body = true"###,
     #[test]
     fn rate_key_keeps_parts_and_rules_apart() {
         let rule = |id: &str| CompiledRateRule {
+            response_status_codes: None,
+            response_config_fingerprint: None,
             id: id.to_string(),
             name: "k".to_string(),
             expression: None,
@@ -11548,6 +12592,8 @@ inspect_body = true"###,
     fn rate_counters_full_of_bans_refuse_new_keys() {
         let policy = RateLimitPolicy {
             rules: vec![CompiledRateRule {
+                response_status_codes: None,
+                response_config_fingerprint: None,
                 id: "rl-cap".to_string(),
                 name: "cap".to_string(),
                 expression: None,
@@ -11606,6 +12652,8 @@ inspect_body = true"###,
     fn rate_policy_counts_per_key_and_expires() {
         let policy = RateLimitPolicy {
             rules: vec![CompiledRateRule {
+                response_status_codes: None,
+                response_config_fingerprint: None,
                 id: "rl".to_string(),
                 name: "per-ip".to_string(),
                 expression: None,
@@ -11667,6 +12715,133 @@ inspect_body = true"###,
                 .deny
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_expression_matches_named_ip_group() {
+        let rule = rate_rule(
+            "rl-ip-group",
+            vec![proto::RateLimitCharacteristics::RateLimitCharIp],
+            r#"ip.src in ip.src.group("trusted_networks")"#,
+            1,
+            proto::WafAction::Block,
+            60,
+        );
+        let ip_groups = vec![proto::IpGroupSnapshot {
+            group_key: "trusted_networks".to_string(),
+            ip_ranges: vec!["203.0.113.0/24".to_string()],
+        }];
+        let (_guard, _agent, _dir) =
+            install_rate_agent_with_groups(vec![rule], ip_groups).await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            run_rate_request(&plugin, "203.0.113.9", "/", None).await
+                == RequestPluginResult::Continue
+        );
+        let RequestPluginResult::Respond(response) =
+            run_rate_request(&plugin, "203.0.113.9", "/", None).await
+        else {
+            panic!("trusted group member should be rate limited");
+        };
+        assert_eq!(http::StatusCode::TOO_MANY_REQUESTS, response.status);
+
+        // An address outside the group must not be counted by this rule.
+        for _ in 0..3 {
+            assert!(
+                run_rate_request(&plugin, "198.51.100.7", "/", None).await
+                    == RequestPluginResult::Continue
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_named_ip_group_exception_skips_counting() {
+        let mut rule = rate_rule(
+            "rl-ip-group-exception",
+            vec![proto::RateLimitCharacteristics::RateLimitCharIp],
+            "",
+            1,
+            proto::WafAction::Block,
+            60,
+        );
+        rule.exception_expression =
+            r#"ip.src in ip.src.group("trusted_networks")"#.to_string();
+        let ip_groups = vec![proto::IpGroupSnapshot {
+            group_key: "trusted_networks".to_string(),
+            ip_ranges: vec!["203.0.113.0/24".to_string()],
+        }];
+        let (_guard, _agent, _dir) =
+            install_rate_agent_with_groups(vec![rule], ip_groups).await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        // Members of the exception group never consume the rule's counter.
+        for _ in 0..3 {
+            assert_eq!(
+                RequestPluginResult::Continue,
+                run_rate_request(&plugin, "203.0.113.9", "/", None).await
+            );
+        }
+
+        // A non-member is still subject to the rate limit.
+        assert_eq!(
+            RequestPluginResult::Continue,
+            run_rate_request(&plugin, "198.51.100.7", "/", None).await
+        );
+        let RequestPluginResult::Respond(response) =
+            run_rate_request(&plugin, "198.51.100.7", "/", None).await
+        else {
+            panic!("non-member should be rate limited");
+        };
+        assert_eq!(http::StatusCode::TOO_MANY_REQUESTS, response.status);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_not_in_named_ip_group_supports_ipv6() {
+        let rule = rate_rule(
+            "rl-ip-group-not-in-v6",
+            vec![proto::RateLimitCharacteristics::RateLimitCharIp],
+            r#"ip.src not in ip.src.group("blocked_ipv6")"#,
+            1,
+            proto::WafAction::Block,
+            60,
+        );
+        let ip_groups = vec![proto::IpGroupSnapshot {
+            group_key: "blocked_ipv6".to_string(),
+            ip_ranges: vec!["2001:db8::/32".to_string()],
+        }];
+        let (_guard, _agent, _dir) =
+            install_rate_agent_with_groups(vec![rule], ip_groups).await;
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        // IPv6 addresses inside the group are excluded by "not in".
+        for _ in 0..3 {
+            assert_eq!(
+                RequestPluginResult::Continue,
+                run_rate_request(&plugin, "2001:db8::1", "/", None).await
+            );
+        }
+
+        // An IPv6 address outside the group is counted and rate limited.
+        assert_eq!(
+            RequestPluginResult::Continue,
+            run_rate_request(&plugin, "2001:4860:4860::8888", "/", None).await
+        );
+        let RequestPluginResult::Respond(response) =
+            run_rate_request(&plugin, "2001:4860:4860::8888", "/", None).await
+        else {
+            panic!("IPv6 non-member should be rate limited");
+        };
+        assert_eq!(http::StatusCode::TOO_MANY_REQUESTS, response.status);
     }
 
     /// A block action answers the third request over the threshold with 429
@@ -12362,7 +13537,7 @@ inspect_body = true"###,
         );
         assert_eq!(
             Some("challenge".to_string()),
-            response_header(&resp, "x-pingwaf-mitigated")
+            response_header(&resp, "x-wafred-mitigated")
         );
         // The page states the difficulty the verifier will demand.
         let pending = crate::challenge::peek_pending("req-waf-mint-1")
@@ -12389,7 +13564,7 @@ inspect_body = true"###,
         assert_eq!(http::StatusCode::TOO_MANY_REQUESTS, resp.status);
         assert_eq!(
             Some("block".to_string()),
-            response_header(&resp, "x-pingwaf-mitigated")
+            response_header(&resp, "x-wafred-mitigated")
         );
         assert!(
             crate::challenge::peek_pending("req-waf-mint-2").is_none(),
@@ -12463,7 +13638,7 @@ inspect_body = true"###,
             &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
         )
         .unwrap();
-        let input = "POST /_pingwaf/challenge/verify HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
+        let input = "POST /_wafred/challenge/verify HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
         let mock_io = Builder::new().read(input.as_bytes()).build();
         let mut session = Session::new_h1(Box::new(mock_io));
         session.read_request().await.unwrap();
@@ -12488,6 +13663,9 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -12515,6 +13693,7 @@ inspect_body = true"###,
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,
@@ -12618,5 +13797,218 @@ inspect_body = true"###,
         )])
         .unwrap();
         assert_eq!(compiled.match_path("/anon").unwrap().name, "/anon");
+    }
+}
+
+#[cfg(test)]
+mod response_rate_tests {
+    use super::*;
+
+    fn pending(
+        key: u128,
+        threshold: u32,
+        mitigation_secs: u64,
+    ) -> PendingResponseRate {
+        PendingResponseRate {
+            key: RateKey(key),
+            rule_id: "response-test".to_string(),
+            rule_name: "Response test".to_string(),
+            action: RateAction::Block,
+            status_codes: vec![400, 403, 404, 405],
+            period_secs: 60,
+            threshold,
+            mitigation_secs,
+        }
+    }
+
+    fn compiled(threshold: u32, mitigation_secs: u64) -> CompiledRateRule {
+        CompiledRateRule {
+            response_status_codes: Some(vec![400, 403, 404, 405]),
+            response_config_fingerprint: Some(
+                "response-test-fingerprint".to_string(),
+            ),
+            id: "response-test".to_string(),
+            name: "Response test".to_string(),
+            expression: None,
+            exception: None,
+            chars: vec![RateChar::Ip],
+            period_secs: 60,
+            threshold,
+            mitigation_secs,
+            action: RateAction::Block,
+        }
+    }
+
+    #[test]
+    fn response_rate_ignores_non_matching_statuses() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 3, 300);
+
+        for status in [200, 201, 301, 302, 429, 500, 502, 503, 504] {
+            assert!(!counters.count_response(&rule, status, 1000));
+        }
+
+        assert_eq!(counters.len(), 0);
+    }
+
+    #[test]
+    fn response_rate_combines_matching_statuses() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 3, 300);
+
+        assert!(!counters.count_response(&rule, 400, 1000));
+        assert!(!counters.count_response(&rule, 403, 1000));
+        assert!(!counters.count_response(&rule, 404, 1000));
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 3);
+
+        assert!(counters.count_response(&rule, 405, 1000));
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 4);
+    }
+
+    #[test]
+    fn response_rate_triggers_only_above_threshold() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 3, 300);
+        let policy = compiled(3, 300);
+
+        for _ in 0..3 {
+            assert!(!counters.count_response(&rule, 404, 1000));
+        }
+
+        assert_eq!(counters.response_mitigation(rule.key, &policy, 1000), None);
+
+        assert!(counters.count_response(&rule, 404, 1000));
+
+        assert_eq!(
+            counters.response_mitigation(rule.key, &policy, 1000),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn response_rate_inflight_responses_do_not_extend_ban() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 1, 300);
+        let policy = compiled(1, 300);
+
+        assert!(!counters.count_response(&rule, 404, 1000));
+        assert!(counters.count_response(&rule, 404, 1000));
+
+        for _ in 0..100 {
+            assert!(!counters.count_response(&rule, 404, 1100));
+        }
+
+        assert_eq!(
+            counters.response_mitigation(rule.key, &policy, 1100),
+            Some(200)
+        );
+
+        let entry = counters.map.get(&rule.key).unwrap();
+        assert_eq!(entry.count, 2);
+        assert_eq!(entry.blocked_until, 1300);
+    }
+
+    #[test]
+    fn response_rate_expired_mitigation_resets_count() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 1, 10);
+        let policy = compiled(1, 10);
+
+        assert!(!counters.count_response(&rule, 404, 1000));
+        assert!(counters.count_response(&rule, 404, 1000));
+
+        assert_eq!(
+            counters.response_mitigation(rule.key, &policy, 1009),
+            Some(1)
+        );
+
+        assert_eq!(counters.response_mitigation(rule.key, &policy, 1010), None);
+
+        assert!(!counters.count_response(&rule, 404, 1010));
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 1);
+    }
+
+    #[test]
+    fn response_rate_zero_timeout_expires_at_window_boundary() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 1, 0);
+        let policy = compiled(1, 0);
+
+        assert!(!counters.count_response(&rule, 404, 1000));
+        assert!(counters.count_response(&rule, 404, 1000));
+
+        assert_eq!(
+            counters.response_mitigation(rule.key, &policy, 1000),
+            Some(20)
+        );
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().blocked_until, 1020);
+
+        assert_eq!(counters.response_mitigation(rule.key, &policy, 1020), None);
+
+        assert!(!counters.count_response(&rule, 404, 1020));
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 1);
+    }
+
+    #[test]
+    fn response_rate_window_rollover_resets_count() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 3, 300);
+
+        for _ in 0..3 {
+            assert!(!counters.count_response(&rule, 404, 1019));
+        }
+
+        assert!(!counters.count_response(&rule, 404, 1020));
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 1);
+    }
+
+    #[test]
+    fn response_rate_keys_are_independent() {
+        let counters = RateCounters::default();
+        let first = pending(1, 1, 300);
+        let second = pending(2, 1, 300);
+        let policy = compiled(1, 300);
+
+        assert!(!counters.count_response(&first, 404, 1000));
+        assert!(counters.count_response(&first, 404, 1000));
+
+        assert!(!counters.count_response(&second, 404, 1000));
+
+        assert_eq!(
+            counters.response_mitigation(first.key, &policy, 1000),
+            Some(300)
+        );
+
+        assert_eq!(
+            counters.response_mitigation(second.key, &policy, 1000),
+            None
+        );
+    }
+
+    #[test]
+    fn response_rate_concurrent_increments_are_preserved() {
+        let counters = RateCounters::default();
+        let rule = pending(1, 10000, 300);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let counters = &counters;
+                let rule = &rule;
+
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        assert!(!counters.count_response(rule, 404, 1000));
+                    }
+                });
+            }
+        });
+
+        assert_eq!(counters.map.get(&rule.key).unwrap().count, 800);
     }
 }

@@ -8,6 +8,7 @@ import { Select } from '@/components/ui/Select'
 import { Switch } from '@/components/ui/Switch'
 import { PillMultiSelect } from '@/components/ui/MultiSelect'
 import { useToast } from '@/components/ui/Toast'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { errorMessage } from '@/api/errors'
 import { useCanWrite } from '@/hooks'
@@ -36,6 +37,8 @@ export function ProxyTrustCard({
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
+  const inheritGlobal = Boolean(site.proxy_trust_inherit_global)
+  const editable = canWrite && !inheritGlobal
   const [enabled, setEnabled] = useState(site.trust_proxy_headers)
   const [header, setHeader] = useState(
     site.trusted_header || 'x-forwarded-for',
@@ -48,6 +51,30 @@ export function ProxyTrustCard({
     site.trusted_proxy_group_ids ?? [],
   )
   const [error, setError] = useState<string | null>(null)
+  const [syncedKey, setSyncedKey] = useState(
+    `${site.updated_at}:${inheritGlobal}`,
+  )
+  const nextSyncKey = `${site.updated_at}:${inheritGlobal}`
+  if (nextSyncKey !== syncedKey) {
+    setSyncedKey(nextSyncKey)
+    setEnabled(site.trust_proxy_headers)
+    setHeader(site.trusted_header || 'x-forwarded-for')
+    setLastHop(site.trust_last_hop)
+    setRanges(site.trusted_proxy_ranges.join('\n'))
+    setGroupIds(site.trusted_proxy_group_ids ?? [])
+  }
+
+  const toggleInherit = useMutation({
+    mutationFn: (inherit: boolean) =>
+      sitesApi.update(site.id, { proxy_trust_inherit_global: inherit }),
+    onSuccess: () => {
+      toast.success(t('pages.basic.proxyTrust.saved'))
+      void queryClient.invalidateQueries({
+        queryKey: siteKeys.detail(site.id),
+      })
+    },
+    onError: (e) => setError(errorMessage(e)),
+  })
 
   const savedGroupIds = site.trusted_proxy_group_ids ?? []
   const selectedGroups = ipGroups.filter((g) => groupIds.includes(g.id))
@@ -94,9 +121,17 @@ export function ProxyTrustCard({
         description={t('pages.basic.proxyTrust.description')}
       />
       <CardBody className="space-y-4">
+        <PolicySourceBar
+          inherit={inheritGlobal}
+          canWrite={canWrite}
+          loading={toggleInherit.isPending}
+          globalLink="/policies/delivery#proxy-trust"
+          onSwitchToCustom={() => toggleInherit.mutate(false)}
+          onSwitchToInherit={() => toggleInherit.mutate(true)}
+        />
         <Switch
           checked={enabled}
-          disabled={!canWrite}
+          disabled={!editable}
           label={t('pages.basic.proxyTrust.enabled')}
           description={t('pages.basic.proxyTrust.enabledHint')}
           onCheckedChange={setEnabled}
@@ -111,12 +146,12 @@ export function ProxyTrustCard({
                 value: o.value,
                 label: t(o.labelKey),
               }))}
-              disabled={!canWrite}
+              disabled={!editable}
               onChange={(e) => setHeader(e.target.value)}
             />
             <Switch
               checked={lastHop}
-              disabled={!canWrite}
+              disabled={!editable}
               label={t('pages.basic.proxyTrust.lastHop')}
               description={t('pages.basic.proxyTrust.lastHopHint')}
               onCheckedChange={setLastHop}
@@ -131,7 +166,7 @@ export function ProxyTrustCard({
               }))}
               value={groupIds}
               onChange={setGroupIds}
-              disabled={!canWrite}
+              disabled={!editable}
             />
             <Textarea
               label={t('pages.basic.proxyTrust.ranges')}
@@ -139,7 +174,7 @@ export function ProxyTrustCard({
               value={ranges}
               rows={4}
               mono
-              disabled={!canWrite}
+              disabled={!editable}
               placeholder={'173.245.48.0/20\n2400:cb00::/32'}
               onChange={(e) => setRanges(e.target.value)}
             />
@@ -162,7 +197,7 @@ export function ProxyTrustCard({
             {error}
           </p>
         )}
-        {canWrite && (
+        {editable && (
           <div className="flex justify-end">
             <Button
               variant="primary"

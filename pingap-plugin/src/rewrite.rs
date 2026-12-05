@@ -52,11 +52,6 @@ use pingap_core::{
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use pingwaf_agent::WafredAgent;
-use pingwaf_agent::cache::{
-    RewriteDirection as CacheRewriteDirection,
-    RewriteOperation as CacheRewriteOperation, RewriteRule as CacheRewriteRule,
-};
 use regex::Regex;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -64,6 +59,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tracing::{debug, warn};
+use wafred_agent::WafredAgent;
+use wafred_agent::cache::{
+    RewriteDirection as CacheRewriteDirection,
+    RewriteOperation as CacheRewriteOperation, RewriteRule as CacheRewriteRule,
+};
 
 use crate::host_cache::{HostCacheSweep, touch};
 
@@ -1612,10 +1612,10 @@ impl Plugin for RewritePlugin {
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
-        // Method attribution (see pingwaf-profiler): the timer books the
+        // Method attribution (see wafred-profiler): the timer books the
         // `plugin` module row as well.
-        let _profile = pingwaf_profiler::timed_method(
-            pingwaf_profiler::Method::PluginRewrite,
+        let _profile = wafred_profiler::timed_method(
+            wafred_profiler::Method::PluginRewrite,
         );
         let host = get_host(session.req_header())
             .unwrap_or_default()
@@ -2084,13 +2084,16 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
     mod agent_mode {
         use super::*;
         use crate::waf::tests::install_test_agent;
-        use pingwaf_proto::control_plane as proto;
         use pretty_assertions::assert_eq;
+        use wafred_proto::control_plane as proto;
 
         fn site_config(
             rewrite_rules: Vec<proto::RewriteRule>,
         ) -> proto::SiteConfig {
             proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -2109,6 +2112,7 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,

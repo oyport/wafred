@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Value placed in the `iss` claim of every token minted here.
-pub const ISSUER: &str = "pingwaf-server";
+pub const ISSUER: &str = "wafred-server";
 
 /// `typ` claim for dashboard (human) sessions.
 pub const TOKEN_TYPE_DASHBOARD: &str = "dashboard";
@@ -220,12 +220,10 @@ fn create_token_with_type(
         // Single-use marker: the refresh handler remembers it until expiry.
         claims.jti = Some(Uuid::new_v4().to_string());
     }
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|err| JwtError::Signing(err.to_string()))
+    // jsonwebtoken 12 made the key constructors fallible.
+    let key = EncodingKey::from_secret(secret.as_bytes())?;
+    encode(&Header::new(Algorithm::HS256), &claims, &key)
+        .map_err(|err| JwtError::Signing(err.to_string()))
 }
 
 /// Verifies the signature, issuer and expiry of `token`.
@@ -235,11 +233,8 @@ pub fn verify_token(token: &str, secret: &str) -> Result<Claims, JwtError> {
     // WAFred tokens carry no `aud` claim.
     validation.validate_aud = false;
     validation.leeway = 30;
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )?;
+    let key = DecodingKey::from_secret(secret.as_bytes())?;
+    let data = decode::<Claims>(token, &key, &validation)?;
     Ok(data.claims)
 }
 

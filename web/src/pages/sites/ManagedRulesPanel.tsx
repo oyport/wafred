@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { ErrorState } from '@/components/ErrorState'
+import { PolicySourceBar } from '@/components/waf/PolicySourceBar'
 import { managedRulesApi, wafSettingsApi, wafSettingsKeys } from '@/api/wafSettings'
 import { useCanWrite, useWafSettingsMutation } from '@/hooks'
 import { cn } from '@/lib/utils'
@@ -94,6 +95,8 @@ export function ManagedRulesPanel() {
   }
 
   const busy = updateSettings.isPending
+  const inheritGlobal = Boolean(settings.inherit_global)
+  const effectiveCanWrite = canWrite && !inheritGlobal
   const categoriesOn = (settings.monitor_categories ?? []) as string[]
   const stacksOn = (settings.monitor_stacks ?? []) as string[]
   const monitoredRules = (settings.monitor_managed_rules ?? []) as string[]
@@ -140,6 +143,15 @@ export function ManagedRulesPanel() {
 
   return (
     <div className="flex flex-col gap-4">
+      <PolicySourceBar
+        inherit={inheritGlobal}
+        canWrite={canWrite}
+        loading={busy}
+        globalLink="/policies/security#waf"
+        onSwitchToCustom={() => updateSettings.mutate({ inherit_global: false })}
+        onSwitchToInherit={() => updateSettings.mutate({ inherit_global: true })}
+      />
+      <div className={cn('flex flex-col gap-4', !effectiveCanWrite && inheritGlobal && 'pointer-events-none opacity-65')}>
       {/* ── Attack categories ─────────────────────────────────────────── */}
       <Card>
         <CardHeader
@@ -274,10 +286,11 @@ export function ManagedRulesPanel() {
       {/* ── Backend stacks (collapsed by default) ─────────────────────── */}
       <StacksCard
         stacksOn={stacksOn}
-        canWrite={canWrite}
+        canWrite={effectiveCanWrite}
         busy={busy}
         onToggle={toggleStack}
       />
+      </div>
     </div>
   )
 }

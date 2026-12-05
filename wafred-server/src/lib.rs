@@ -34,6 +34,7 @@ pub mod pki;
 pub mod site_cert;
 pub mod subscription;
 pub mod tls;
+pub mod tls_posture;
 pub mod tunnel_policy;
 pub mod tunnel_token;
 
@@ -43,11 +44,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pingwaf_proto::control_plane::control_plane_server::ControlPlaneServer;
 use sea_orm::{ConnectOptions, Database};
 use sea_orm_migration::MigratorTrait;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
+use wafred_proto::control_plane::control_plane_server::ControlPlaneServer;
 
 use crate::api::state::AppState;
 
@@ -70,11 +71,6 @@ use crate::models::{instance_setting, role, user};
 pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     // ── 1. Validate ──────────────────────────────────────────────────────────
     config.validate()?;
-
-    // The tunnel session-token key is derived from the JWT secret: initialise
-    // it once, before any pairing RPC can mint a token or a bundle can carry
-    // the public half.
-    crate::tunnel_token::init(&config.jwt_secret);
 
     tracing::info!(
         http_addr = %config.http_addr,
@@ -167,6 +163,14 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
 
     // ── 3b. Pin the JWT secret for the life of the instance ────────────────
     resolve_jwt_secret(&db, &mut config).await?;
+
+    // The tunnel session-token key is derived from the JWT secret, so it must
+    // be initialised *after* `resolve_jwt_secret` replaced a public placeholder
+    // with the persisted random secret. Deriving it before that point pinned
+    // the signing key to the placeholder published in this repository: the
+    // public half travels in every rule bundle, which made the private half
+    // computable by anyone who knew a tunnel id.
+    crate::tunnel_token::init(&config.jwt_secret);
 
     // ── 4. Seed default admin ────────────────────────────────────────────────
     seed_admin(&db, &config).await?;
@@ -426,7 +430,14 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         es_client.clone(),
         cache_status,
     );
-    let grpc_server = ControlPlaneServer::new(control_plane_service);
+    // A full-site bundle can exceed tonic's 4 MiB defaults (a large global IP
+    // group alone is ~1.5 MB per copy); raise both directions and negotiate
+    // Zstd, which the agent client also enables.
+    let grpc_server = ControlPlaneServer::new(control_plane_service)
+        .max_decoding_message_size(wafred_proto::MAX_GRPC_MESSAGE_SIZE)
+        .max_encoding_message_size(wafred_proto::MAX_GRPC_MESSAGE_SIZE)
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+        .send_compressed(tonic::codec::CompressionEncoding::Zstd);
 
     // ── 9. Start agent health monitor ───────────────────────────────────────
     let monitor_config =
@@ -456,10 +467,13 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     // ── 9d. Start the certificate expiry scanner ────────────────────────────
     let _cert_expiry_handle = notify::cert_expiry::start(db.clone());
 
-    // ── 9e. Issue and renew self-signed site certificates ───────────────────
+    // ── 9e. Issue and renew the generated site certificates ─────────────────
     // A site that enables HTTPS with the self-signed mode used to push a TLS
-    // listener with no certificate, so every handshake failed. Issue the leaf
-    // now (before the first config push) and keep it renewed from here on.
+    // listener with no certificate, so every handshake failed. The same scan
+    // also repairs the rows a previous version left without material — a site
+    // whose selected certificate or ACME order never delivered (issue #132) —
+    // by issuing the generated fallback leaf. Run it before the first config
+    // push, and keep it renewed from here on.
     match site_cert_renewal::reconcile(&state).await {
         Ok(0) => {},
         Ok(count) => {
@@ -952,5 +966,31 @@ async fn serve_http(
         )
         .with_graceful_shutdown(shutdown_wait())
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The tunnel session-token key is derived from the JWT secret, and the
+    /// public half travels in every rule bundle. Deriving it before
+    /// `resolve_jwt_secret` replaced the public placeholder pinned the signing
+    /// key to a value published in this repository — the private half was then
+    /// computable by anyone who knew a tunnel id. This asserts the ordering at
+    /// the source level: `resolve_jwt_secret` must run first.
+    #[test]
+    fn the_tunnel_key_is_derived_from_the_resolved_secret() {
+        let source = include_str!("lib.rs");
+        let resolve = source
+            .find("resolve_jwt_secret(&db, &mut config).await?")
+            .expect("resolve_jwt_secret is called");
+        let init = source
+            .find("crate::tunnel_token::init(&config.jwt_secret)")
+            .expect("the tunnel signer is initialised");
+        assert!(
+            resolve < init,
+            "the tunnel signer must be initialised after the JWT secret is \
+             resolved, or a deployment on the public placeholder signs tokens \
+             with a key anyone can derive"
+        );
     }
 }

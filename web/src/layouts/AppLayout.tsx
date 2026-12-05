@@ -69,12 +69,14 @@ const crumbKeys: Record<string, string> = {
   'blocked-ips': 'nav.blockedIps',
   notifications: 'nav.notifications',
   'config-versions': 'nav.configVersions',
+  policies: 'nav.group.globalPolicies',
+  delivery: 'nav.globalDeliveryPolicy',
 }
 
 // Sections that are pure path prefixes under a site (they redirect to their
 // first child page) — the breadcrumb shows them as plain text, since they are
 // groupings rather than destinations of their own.
-const crumbSections = new Set(['security', 'rules'])
+const crumbSections = new Set(['security', 'rules', 'policies'])
 
 export function AppLayout() {
   const { t, i18n } = useTranslation()
@@ -165,11 +167,16 @@ export function AppLayout() {
     for (const seg of segments) {
       path += `/${seg}`
       // Skip the raw site id segment; label it as the site name context.
-      const key = crumbKeys[seg]
+      const key =
+        prevSeg === 'policies' && seg === 'security'
+          ? 'nav.globalSecurityPolicy'
+          : crumbKeys[seg]
       if (key) {
+        const isSection =
+          crumbSections.has(seg) && !(prevSeg === 'policies' && seg === 'security')
         items.push({
           label: t(key),
-          to: crumbSections.has(seg) ? undefined : path,
+          to: isSection ? undefined : path,
         })
       } else if (/^[a-zA-Z0-9_-]{8,}$/.test(seg)) {
         // Site detail pages: resolve the id to the site domain via the shared

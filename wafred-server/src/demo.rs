@@ -21,7 +21,7 @@ const EMAIL_ENV: &str = "WAFRED_DEMO_EMAIL";
 const PASSWORD_ENV: &str = "WAFRED_DEMO_PASSWORD";
 const DEFAULT_DEMO_EMAIL: &str = "demo@waf.red";
 const DEFAULT_DEMO_PASSWORD: &str = "demo@waf.red";
-const SAMPLE_DOMAIN: &str = "demo.example.com";
+const SAMPLE_DOMAIN: &str = "demo.waf.red";
 const SAMPLE_AGENT: &str = "Mozilla/5.0 (WAFred Showcase Sample)";
 
 struct Credentials {
@@ -213,6 +213,8 @@ async fn sync_site(db: &DatabaseConnection, owner_id: Uuid) -> Result<Uuid> {
             name: "WAFred 示例商店".to_string(),
             domain: SAMPLE_DOMAIN.to_string(),
             alternate_domains: None,
+            target_tags: Some(vec!["demo".to_string()]),
+            forwarded_headers: Some("append".to_string()),
             upstream_address: "127.0.0.1:8081".to_string(),
             upstream_tls: Some(false),
             status: Some(site_status::PAUSED.to_string()),

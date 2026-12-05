@@ -171,7 +171,7 @@ release-full:
 # embedded dashboard. This is the artifact install.sh --mode agent downloads;
 # `edge` only gates code, so it shares the cargo cache with the full build.
 release-agent:
-	cargo build --release --bin wafred-agent --features=tracing,edge
+	cargo build --release --bin wafred-agent --features=tracing,imageoptim,edge
 	ls -lh target/release/wafred-agent
 
 # The full feature set on the rustls TLS backend (no OpenSSL in the binary)
@@ -205,7 +205,7 @@ publish:
 	cargo publish --registry crates-io --no-verify
 
 hooks:
-	cp hooks/* .git/hooks/
+	mkdir -p .git/hooks && cp scripts/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 
 # CHANGELOG.md is written by hand, one section per release, in the same style
 # as the ones above it: a short "why" per entry, not the commit subjects. It is
@@ -264,12 +264,17 @@ check-version:
 # Static consistency checks for docs and agent prompts: frontmatter, model
 # names, cross references, markdown links. No toolchain deps, runs anywhere.
 # Not in GUARDED: touches no cargo artifacts, so the disk guard is pointless.
-check-docs: check-api-docs
+check-docs: check-api-docs check-brand
 	./scripts/check-docs-prompts.sh
+
+# Brand & license guard: ensures upstream syncs do not regress WAFred brand
+# identifiers, license/attribution files, or Dockerfile workspace coverage.
+check-brand:
+	./scripts/check-brand.sh
 
 # Every axum route must have a `### METHOD /path` section in docs/api.md.
 # Pure static check: no toolchain, no network.
 check-api-docs:
 	python3 ./scripts/check-api-docs.py
 
-.PHONY: check-docs check-api-docs
+.PHONY: check-docs check-api-docs check-brand

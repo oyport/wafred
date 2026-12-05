@@ -51,6 +51,27 @@ Available fields include `http.request.uri.path`, `http.request.uri.full`, `http
 
 Operators: `eq`/`=`/`==`, `ne`/`!=`, `contains`, `not_contains`, `matches`, `in`, `starts_with`, `ends_with`, `lt`, `gt`, `le`, `ge`, plus the `not <op>` forms.
 
+### Named IP groups
+
+Use the stable `group_key` from an IP group in custom WAF rules, rate-limit
+filters and exceptions, or cache rule match expressions.
+
+```text
+ip.src in ip.src.group("trusted_networks-123456781234")
+ip.src not in ip.src.group("blocked_ranges-abcdef123456")
+```
+
+Use this syntax only with `ip.src` and `in` or `not in`. The group must be
+enabled and either global or linked to the site's rules. Renaming a group
+keeps its key. Migration 000114 adds keys to existing groups and enforces
+uniqueness. The control plane validates references on save and blocks
+deleting, disabling or unlinking a group while an affected rule uses it.
+
+Upgrade all affected agents to the first release containing this feature
+before using it. Agents on 0.33.14 and earlier skip rules with this syntax.
+An agent also skips and logs the entire rule if it cannot compile a group
+reference. A skipped block rule provides no protection.
+
 ## Managed rules
 
 Fifteen `WAFRED-xxxx` rules ship in the binary and are loaded according to the configured level. They cover injection families, admin path exposure, scanner user agents, forbidden methods, JNDI payloads and oversized URIs. A managed rule that fails to parse is skipped with a warning rather than failing the whole bundle.
@@ -74,7 +95,7 @@ Fifteen `WAFRED-xxxx` rules ship in the binary and are loaded according to the c
 
 Difficulty is adaptive: it starts at `pow_difficulty` and rises per client (up to `pow_max_difficulty`) with failed verifications and with request volume above `rate_threshold`, then drops back to the base after a successful pass. Issuance and verification are also capped per IP and minute (`pow_issue_limit_per_min`, `pow_verify_limit_per_min`): over the issuance limit the visitor gets a `429` page, and over the verification limit the submission is refused without spending the pending challenge.
 
-Challenge levels are `None`, `NonInteractive`, `Managed` (picks per request risk) and `Interactive`. Proof of work uses SHA-256 with a leading-zero target. A pass is stored in `__pingwaf_clearance`, a cookie whose value is `base64(payload).base64(HMAC-SHA256)` and which is bound to the host that issued it, so it cannot be replayed against another hostname. Alternate domains of the same site each need their own pass.
+Challenge levels are `None`, `NonInteractive`, `Managed` (picks per request risk) and `Interactive`. Proof of work uses SHA-256 with a leading-zero target. A pass is stored in `__wafred_clearance`, a cookie whose value is `base64(payload).base64(HMAC-SHA256)` and which is bound to the host that issued it, so it cannot be replayed against another hostname. Alternate domains of the same site each need their own pass.
 
 ## Bot policy
 

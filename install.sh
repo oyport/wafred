@@ -499,6 +499,58 @@ toml_string() { # $1 raw value -> escaped TOML basic-string body
     printf '%s' "$value"
 }
 
+# Value of `key` in the [agent] section of a TOML file (empty when absent).
+#
+# In agent mode the config file is authoritative, so the installer has to read
+# it before it can decide whether a flag changes anything — writing a second
+# copy into the unit only produced a line that never took effect.
+agent_config_value() { # $1 file, $2 key
+    [[ -f "$1" ]] || return 0
+    awk -v key="$2" '
+        /^[[:space:]]*\[/ { in_agent = ($0 ~ /^[[:space:]]*\[agent\][[:space:]]*$/); next }
+        in_agent && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*/, "", line)
+            sub(/[[:space:]]*#.*$/, "", line)
+            gsub(/^"|"$/, "", line)
+            print line
+            exit
+        }
+    ' "$1"
+}
+
+# Sets `key` inside [agent], replacing the line or appending it to the section.
+# Returns 0 only when the file actually changed.
+agent_config_set() { # $1 file, $2 key, $3 value
+    local file="$1" key="$2" value="$3"
+    [[ -f "$file" && -n "$value" ]] || return 1
+    [[ "$(agent_config_value "$file" "$key")" == "$value" ]] && return 1
+    local tmp
+    tmp="$(mktemp "${file}.XXXXXX")" || return 1
+    if ! awk -v key="$key" -v value="$(toml_string "$value")" '
+        /^[[:space:]]*\[/ {
+            if (in_agent && !done) { printf "%s = \"%s\"\n", key, value; done = 1 }
+            in_agent = ($0 ~ /^[[:space:]]*\[agent\][[:space:]]*$/)
+            print
+            next
+        }
+        in_agent && !done && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            printf "%s = \"%s\"\n", key, value
+            done = 1
+            next
+        }
+        { print }
+        END { if (in_agent && !done) printf "%s = \"%s\"\n", key, value }
+    ' "$file" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv "$tmp" "$file"
+    # Confirm the write landed inside [agent]: a file without that section is
+    # left alone rather than reported as updated.
+    [[ "$(agent_config_value "$file" "$key")" == "$value" ]]
+}
+
 systemd_env() { # $1 variable name, $2 value -> Environment="NAME=value"
     local value="${2//\\/\\\\}"
     value="${value//\"/\\\"}"
@@ -696,7 +748,24 @@ print_plan_summary() {
         fi
         echo "  service:     ${SERVICE_NAME}"
     elif [[ "${MODE:-all-in-one}" == "agent" ]]; then
-        echo "  control:     ${SERVER_URL}"
+        echo "  service:     ${SERVICE_NAME}"
+        # In agent mode the config file wins, so show what the agent will
+        # actually dial — the flag's value only when it is about to replace it.
+        local effective_url="${SERVER_URL}"
+        local url_source=""
+        if [[ "$CONFIG_PRESENT" == "true" ]]; then
+            local file_url
+            file_url="$(agent_config_value "${CONFIG_DIR}/wafred.toml" server_url)"
+            if [[ -n "$file_url" ]]; then
+                if [[ "$AGENT_SERVER_URL_GIVEN" == "true" && "$file_url" != "$SERVER_URL" ]]; then
+                    url_source=" (updates [agent].server_url in the existing config)"
+                else
+                    effective_url="$file_url"
+                    url_source=" (from the existing config file)"
+                fi
+            fi
+        fi
+        echo "  control:     ${effective_url}${url_source}"
         if [[ -n "$SERVER_CA_CERT" ]]; then
             echo "  control CA:  ${SERVER_CA_CERT} -> ${CONFIG_DIR}/grpc-ca.pem"
         else
@@ -807,6 +876,15 @@ ASSET_PREFIX="$(asset_prefix "$MODE")"
 ARCHIVE_BINARY="$ASSET_PREFIX"
 
 validate_install_values
+
+# Which agent values the operator supplied (flag or environment) before the
+# defaults fill them in: only an explicit value may update an existing config
+# file, or a bare `install.sh --mode agent` would rewrite the operator's URL
+# with the 127.0.0.1 default.
+AGENT_SERVER_URL_GIVEN=false; [[ -n "$SERVER_URL" ]] && AGENT_SERVER_URL_GIVEN=true
+AGENT_API_KEY_GIVEN=false; [[ -n "$API_KEY" ]] && AGENT_API_KEY_GIVEN=true
+AGENT_SERVER_CA_GIVEN=false; [[ -n "$SERVER_CA_CERT" ]] && AGENT_SERVER_CA_GIVEN=true
+AGENT_TLS_NAME_GIVEN=false; [[ -n "$SERVER_TLS_NAME" ]] && AGENT_TLS_NAME_GIVEN=true
 
 # Agents and tunnel connectors talk to the control plane, never to PostgreSQL.
 if [[ "$MODE" == "agent" || "$MODE" == "tunnel" ]]; then
@@ -1118,8 +1196,8 @@ install_tunnel_connector() {
         fatal "Cannot write ${CONFIG_DIR} without sudo."
     fi
     $cmd mkdir -p "$CONFIG_DIR" "${DATA_DIR}/tunnel"
-    if [[ "$OS" == "linux" ]] && ! id -u pingwaf >/dev/null 2>&1; then
-        $cmd useradd -r -m -d "$DATA_DIR" -s /usr/sbin/nologin pingwaf 2>/dev/null || true
+    if [[ "$OS" == "linux" ]] && ! id -u wafred >/dev/null 2>&1; then
+        $cmd useradd -r -m -d "$DATA_DIR" -s /usr/sbin/nologin wafred 2>/dev/null || true
     fi
     if [[ "$OS" == "linux" ]]; then
         $cmd chown -R wafred:wafred "${DATA_DIR}/tunnel" 2>/dev/null || true
@@ -1165,7 +1243,7 @@ install_tunnel_connector() {
         ${tls_args[@]+"${tls_args[@]}"}; then
         fatal "Pairing failed. Check --server-url/--server-ca-cert, and mint a fresh token in Edge Agents -> Tunnels."
     fi
-    $cmd chown root:pingwaf "$config_file" 2>/dev/null || true
+    $cmd chown root:wafred "$config_file" 2>/dev/null || true
     $cmd chmod 0640 "$config_file" 2>/dev/null || true
     success "Paired; configuration written to ${config_file}"
 
@@ -1187,8 +1265,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pingwaf
-Group=pingwaf
+User=wafred
+Group=wafred
 ExecStart=${INSTALL_DIR}/${BINARY_NAME} run --config ${config_file}
 # The connector retries network and control-plane failures internally, so it
 # only exits when it was revoked or told to stop. `on-failure` keeps a revoked
@@ -1306,7 +1384,7 @@ install_agent_ca() {
     $cmd cp "$SERVER_CA_CERT" "$dest" || \
         fatal "Could not copy the control-plane CA to ${dest}."
     $cmd chmod 0644 "$dest" 2>/dev/null || true
-    $cmd chown root:pingwaf "$dest" 2>/dev/null || true
+    $cmd chown root:wafred "$dest" 2>/dev/null || true
     SERVER_CA_CERT="$dest"
     success "Control-plane CA installed at ${dest}"
 }
@@ -1722,6 +1800,7 @@ EOF
             warn "The agent service is active but did not register within 60s."
             warn "Check the control-plane URL, API key and CA:"
             warn "  journalctl -u ${SERVICE_NAME} -e"
+            warn "A refused connection means nothing listens on that address: if the control plane runs on another host, publish its gRPC port (--listen-public for the installer, WAFRED_GRPC_BIND=0.0.0.0 for compose) and allow this node through the firewall."
             return 1
         fi
         return

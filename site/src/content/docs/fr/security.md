@@ -12,7 +12,7 @@ Signalez-la toujours en privé — jamais dans une issue, une discussion ou une
 pull request publique.
 
 - **GitHub private vulnerability reporting (recommandé) :**
-  [Signaler une vulnérabilité](https://github.com/shuaiZend/WAFred/security/advisories/new)
+  [Signaler une vulnérabilité](https://github.com/oyport/wafred/security/advisories/new)
   — privé, suivi, et le chemin le plus rapide vers un correctif.
 - **E-mail :** `security@waf.red`, surveillé par au moins deux mainteneurs.
   Une clé PGP est en cours de publication ; tant que son empreinte n'est pas
@@ -25,19 +25,18 @@ masquez jetons et mots de passe. Nous accusons réception sous trois jours ouvr�
 donnons des nouvelles chaque semaine pendant la préparation du correctif et
 coordonnons la divulgation après sa publication (ou à 90 jours, au plus tôt). La
 politique complète se trouve dans
-[SECURITY.md](https://github.com/shuaiZend/WAFred/blob/main/SECURITY.md).
+[SECURITY.md](https://github.com/oyport/wafred/blob/main/SECURITY.md).
 
 ## Versions supportées
 
 | Version | Statut | Correctifs de sécurité |
 | --- | --- | --- |
-| `0.32.x` (ligne actuelle) | Supportée | Oui |
-| `0.31.x` | Correctifs critiques uniquement | Sur demande, best effort |
-| `0.30.x` et antérieures | Fin de vie | Non |
+| `1.0.x` (ligne actuelle WAFred) | Supportée | Oui |
+| `1.0.0`–`1.0.4` | Remplacée (passez à la dernière `1.0.x`) | Pas de rétroportage séparé |
 
 Seule la ligne actuelle reçoit des correctifs garantis ; les correctifs de
 sécurité sortent en versions de patch et sont listés sous `### Security` dans le
-[changelog](https://github.com/shuaiZend/WAFred/blob/main/CHANGELOG.md).
+[changelog](https://github.com/oyport/wafred/blob/main/CHANGELOG.md).
 
 ## Durcissement avant exposition
 
@@ -69,5 +68,5 @@ d'exposer une instance à un réseau que vous ne contrôlez pas :
 
 La liste complète, avec les variables exactes, les étapes de sauvegarde et les
 avertissements de rotation, se trouve dans
-[SECURITY.md](https://github.com/shuaiZend/WAFred/blob/main/SECURITY.md#hardening-checklist)
-et [docs/deployment.md](https://github.com/shuaiZend/WAFred/blob/main/docs/deployment.md).
+[SECURITY.md](https://github.com/oyport/wafred/blob/main/SECURITY.md#hardening-checklist)
+et [docs/deployment.md](https://github.com/oyport/wafred/blob/main/docs/deployment.md).

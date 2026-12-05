@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pingap_config::PingapConfig;
+use pingap_config::{PingapConfig, ServerHeader};
 use pingora::protocols::l4::ext::TcpKeepalive;
 use std::fmt;
 use std::time::Duration;
@@ -54,6 +54,10 @@ pub struct ServerConf {
     // Example: "127.0.0.1:3000,127.0.0.1:3001"
     pub addr: String,
 
+    // None preserves the default, Some(Some(value)) sets a value, and
+    // Some(None) hides it.
+    pub server_header: Option<Option<String>>,
+
     // Access log configuration string. Supports formats like "combined", "tiny", etc.
     // None means access logging is disabled
     pub access_log: Option<String>,
@@ -76,6 +80,9 @@ pub struct ServerConf {
     // Maximum TLS version the server will support
     // Common values: "TLSv1.2", "TLSv1.3"
     pub tls_max_version: Option<String>,
+
+    // Downstream post-quantum key-exchange policy: prefer/require/off.
+    pub pq_mode: Option<String>,
 
     // Number of worker threads for handling connections
     // None means use system default
@@ -345,8 +352,15 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
             tls_cipher_list: item.tls_cipher_list.clone(),
             tls_ciphersuites: item.tls_ciphersuites.clone(),
             tls_min_version: item.tls_min_version.clone(),
+            pq_mode: item.pq_mode.clone(),
             tls_max_version: item.tls_max_version.clone(),
             addr: item.addr,
+            server_header: item.server_header.as_ref().map(|setting| {
+                match setting {
+                    ServerHeader::Value(value) => Some(value.clone()),
+                    ServerHeader::Disabled(_) => None,
+                }
+            }),
             access_log: item.access_log,
             locations: item.locations.unwrap_or_default(),
             threads: item.threads,

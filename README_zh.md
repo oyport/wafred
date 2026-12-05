@@ -4,7 +4,7 @@
 
 **基于 [`pingap`](https://github.com/vicanso/pingap) 与 Cloudflare [`Pingora`](https://github.com/cloudflare/pingora) 构建的分布式、集中控制的高性能 Web 应用防火墙（WAF）。**
 
-语义级攻击检测 · Cloudflare 风格规则 · CC 与 Bot 防护 · TLS 自动签发 · 内嵌多语言控制台
+语义级攻击检测 · Cloudflare 风格规则 · CC 与 Bot 防护 · TLS 自动签发 · 后量子 TLS · 内嵌多语言控制台
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](https://www.rust-lang.org/)
@@ -86,6 +86,7 @@
 - **隧道（Tunnel）**——内网服务**无需入站端口、无需公网 IP** 即可接入：独立二进制 `wafred-tunnel` 主动向边缘节点拨号，绑定隧道的源站池经正常请求链路（WAF、限流、缓存、日志、证书）转发。配对与管理统一在 **边缘节点 → 隧道** 页；详见 [用户指南](docs/zh/user-guide.md#tunnel内网服务免入站端口接入)。
 
 ### 🔐 TLS 与证书
+- **后量子 TLS 密钥交换**——TLS 1.3 优先协商混合组 **`X25519MLKEM768`**（OpenSSL 3.5+ 与 rustls + aws-lc-rs），并保留 X25519/P-256 回退。策略（`prefer` / `require` / `off`）可按站点（下游）与源站池（上游）分别配置；控制台展示协商组、TLS 版本、后量子状态、证书签名算法与 TLS 后端。
 - **ACME / Let's Encrypt 自动签发与续期**，直接在边缘完成（HTTP-01 与 DNS-01）。
 - **多 DNS 提供商**支持 DNS-01（阿里云、Cloudflare、腾讯云 DNSPod、华为云、彩虹DNS、手动）。
 - **每站点证书状态**（`valid` / `即将过期` / `expired`）通过心跳上报控制面，并提供可检索的 ACME 事件日志。
@@ -160,18 +161,19 @@ WAFred 行是 2026-11-22 修正 framing 后的本地实测。PingWAF 早期 P13 
 
 | Crate | 职责 |
 | --- | --- |
-| [`pingwaf-proto`](./wafred-proto) | 控制面 gRPC 协议定义（单一来源：`control_plane.proto`） |
-| [`pingwaf-server`](./wafred-server) | 控制面：Axum REST + tonic gRPC + SeaORM/PostgreSQL + ES 日志 + 内嵌前端 + Agent 健康监控 |
+| [`wafred-proto`](./wafred-proto) | 控制面 gRPC 协议定义（单一来源：`control_plane.proto`） |
+| [`wafred-server`](./wafred-server) | 控制面：Axum REST + tonic gRPC + SeaORM/PostgreSQL + ES 日志 + 内嵌前端 + Agent 健康监控 |
 | [`wafred-agent`](./wafred-agent) | 数据面 Agent：连接控制面、规则缓存 + 磁盘持久化、回传日志/指标、接收命令 |
-| [`pingwaf-waf`](./wafred-waf) | 检测引擎：归一化 → 签名 → 表达式 → 异常评分 |
-| [`pingwaf-challenge`](./wafred-challenge) | 动态挑战子系统：JS 5 秒盾、交互式挑战、PoW、浏览器指纹、HMAC 签名 clearance cookie |
-| `pingwaf-profiler` / `pingwaf-system`（无 README） | 进程内 CPU/内存归因与快照，经 `/api/v1/system/profile` 与 `/api/v1/system/metrics` 提供 |
+| [`wafred-waf`](./wafred-waf) | 检测引擎：归一化 → 签名 → 表达式 → 异常评分 |
+| [`wafred-challenge`](./wafred-challenge) | 动态挑战子系统：JS 5 秒盾、交互式挑战、PoW、浏览器指纹、HMAC 签名 clearance cookie |
+| `wafred-profiler` / `wafred-system`（无 README） | 进程内 CPU/内存归因与快照，经 `/api/v1/system/profile` 与 `/api/v1/system/metrics` 提供 |
 
 WAFred 的操作入口使用 `wafred` 命令、`WAFRED_*` 环境变量、`wafred.service`、
 `/etc/wafred` 与 `/var/lib/wafred` 路径、`wafred` PostgreSQL 用户/数据库和
 `wafred` ES 索引前缀和 `WAFRED-*` 托管规则 ID。旧 PingWAF 部署不会自动迁移；
 例如需将 `PINGWAF_*` 改为 `WAFRED_*`、将 `PINGWAF-1001` 改为 `WAFRED-1001`。
-内部 Rust crate 名称与 gRPC 协议字段仍保留其来源标识。
+WAFred 自有 Rust crate 名称和目录已统一为 `wafred-*`；继承自 PingAP 的代理底座保留
+`pingap-*` 命名。旧 PingWAF 运行标识不会作为兼容别名读取。
 
 ---
 
@@ -291,7 +293,7 @@ WAFRED_CONFIG=/etc/wafred/wafred.toml wafred all-in-one   # 等价写法
 
 ## 🤝 参与贡献
 
-欢迎贡献代码！在提交 Pull Request 前，请先阅读 **[CONTRIBUTING.md](./CONTRIBUTING.md)**；如需负责任地报告安全漏洞，请见 **[SECURITY.md](./SECURITY.md)**——请通过 [GitHub 私密漏洞报告](https://github.com/shuaiZend/PingWAF/security/advisories/new) 或 `security@pingwaf.com` 私密提交，切勿在公开 Issue 中披露漏洞细节。
+欢迎贡献代码！在提交 Pull Request 前，请先阅读 **[CONTRIBUTING.md](./CONTRIBUTING.md)**；如需负责任地报告安全漏洞，请见 **[SECURITY.md](./SECURITY.md)**，并通过 [WAFred GitHub 私密漏洞报告](https://github.com/oyport/wafred/security/advisories/new) 私密提交，切勿在公开 Issue 中披露漏洞细节。
 
 ---
 

@@ -31,6 +31,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Define string constants for commonly used HTTP header names.
+/// How the proxy forwards client-identity headers to the upstream.
+///
+/// `Append` keeps the trusted hop chain and appends the peer (the historic
+/// reverse-proxy behaviour). `Replace` discards the inbound chain and sends
+/// the resolved client IP only. `Off` removes the inbound headers and sends
+/// none — for origins that resolve the real client IP themselves.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedHeadersMode {
+    /// Append the resolved client IP to the trusted chain (default).
+    #[default]
+    Append,
+    /// Discard the inbound chain and send the resolved client IP only.
+    Replace,
+    /// Remove the inbound headers and send none.
+    Off,
+}
+
 const HTTP_HEADER_X_FORWARDED_FOR: &str = "x-forwarded-for";
 const HTTP_HEADER_X_REAL_IP: &str = "x-real-ip";
 /// The scheme the outermost proxy saw; read only from a trusted peer.
@@ -882,7 +910,7 @@ pub fn get_req_header_value<'a>(
 /// fields (RFC 9113 §8.2.3), and Chromium does exactly that once the jar grows
 /// past its per-field budget. Reading only the first field therefore hides
 /// every cookie the client sent after the split point — that is how a valid
-/// `__pingwaf_clearance` cookie became invisible and the JS challenge was
+/// `__wafred_clearance` cookie became invisible and the JS challenge was
 /// re-issued on every request (2026-11-24, issue #108). Every field is parsed
 /// here, in wire order, so a caller never has to know how many arrived.
 ///
@@ -1980,13 +2008,13 @@ mod tests {
         req.append_header("Cookie", "app_id=12345; preferences=A=1|B=1")
             .unwrap();
         req.append_header("Cookie", "session_id=98765").unwrap();
-        req.append_header("Cookie", "__pingwaf_clearance=signed-token")
+        req.append_header("Cookie", "__wafred_clearance=signed-token")
             .unwrap();
 
         // The first field still resolves, and so does the last one.
         assert_eq!(get_cookie_value(&req, "app_id").as_deref(), Some("12345"));
         assert_eq!(
-            get_cookie_value(&req, "__pingwaf_clearance").as_deref(),
+            get_cookie_value(&req, "__wafred_clearance").as_deref(),
             Some("signed-token")
         );
         assert_eq!(

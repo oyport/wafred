@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, error, info, warn};
 
-use pingwaf_proto::control_plane::{
+use wafred_proto::control_plane::{
     self as proto, control_plane_client::ControlPlaneClient as ProtoClient,
 };
 
@@ -374,6 +374,20 @@ impl ControlPlaneClient {
         Some(entry)
     }
 
+    /// Builds a control-plane client with the message limits and compression
+    /// a full-site bundle needs.
+    ///
+    /// The generated client's 4 MiB default rejected a bundle carrying a large
+    /// global IP group, so the agent never synced and kept serving its old
+    /// cache. The server side enables the same limits and Zstd.
+    fn new_proto_client(channel: Channel) -> ProtoClient<Channel> {
+        ProtoClient::new(channel)
+            .max_decoding_message_size(wafred_proto::MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(wafred_proto::MAX_GRPC_MESSAGE_SIZE)
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .send_compressed(tonic::codec::CompressionEncoding::Zstd)
+    }
+
     /// Establish the gRPC channel to the control plane server.
     async fn create_channel(&self) -> anyhow::Result<Channel> {
         let endpoint = Endpoint::from_shared(self.config.server_url.clone())
@@ -402,7 +416,7 @@ impl ControlPlaneClient {
         &self,
         channel: Channel,
     ) -> anyhow::Result<proto::RegisterAgentResponse> {
-        let mut client = ProtoClient::new(channel);
+        let mut client = Self::new_proto_client(channel);
 
         let hostname = get_hostname();
         let (cpu_cores, memory_bytes, os_info) = get_system_info();
@@ -551,8 +565,17 @@ impl ControlPlaneClient {
                     info!("Disconnected from control plane, will reconnect");
                 },
                 Err(e) => {
+                    // `%e` prints only the outermost anyhow message, which is
+                    // just "transport error": the cause the operator needs
+                    // ("Connection refused", "timed out", the rustls reason)
+                    // lives deeper in the chain. Log the whole chain, the same
+                    // form `connection_hint` matches on, and name the endpoint
+                    // so the line stands on its own after the startup log has
+                    // scrolled away.
+                    let chain = format!("{e:#}");
                     warn!(
-                        error = %e,
+                        error = %chain,
+                        server_url = %self.config.server_url,
                         hint = connection_hint_field(
                             &e,
                             &self.config.server_url
@@ -743,7 +766,7 @@ impl ControlPlaneClient {
         key_pem: &str,
     ) -> anyhow::Result<proto::PublishCertificateResponse> {
         let token = self.require_agent_token()?;
-        let mut client = ProtoClient::new(channel);
+        let mut client = Self::new_proto_client(channel);
         let response = tokio::time::timeout(
             Duration::from_secs(30),
             client.publish_certificate(proto::PublishCertificateRequest {
@@ -779,7 +802,7 @@ impl ControlPlaneClient {
             debug!("Metric shipping disabled; idling shipper for the session");
             return metric_shipper_disabled().await;
         }
-        let mut client = ProtoClient::new(channel);
+        let mut client = Self::new_proto_client(channel);
         let agent_token = self.agent_token.load_full();
 
         let mut interval =
@@ -825,19 +848,19 @@ impl ControlPlaneClient {
         let metrics = &self.metrics;
         let mut metrics_list = vec![
             proto::Metric {
-                name: "pingwaf_requests_total".to_string(),
+                name: "wafred_requests_total".to_string(),
                 labels: HashMap::new(),
                 value: metrics.requests_total() as f64,
                 r#type: proto::MetricType::MetricCounter as i32,
             },
             proto::Metric {
-                name: "pingwaf_blocked_requests_total".to_string(),
+                name: "wafred_blocked_requests_total".to_string(),
                 labels: HashMap::new(),
                 value: metrics.blocked_requests_total() as f64,
                 r#type: proto::MetricType::MetricCounter as i32,
             },
             proto::Metric {
-                name: "pingwaf_active_connections".to_string(),
+                name: "wafred_active_connections".to_string(),
                 labels: HashMap::new(),
                 value: metrics.active_connections() as f64,
                 r#type: proto::MetricType::MetricGauge as i32,
@@ -845,7 +868,7 @@ impl ControlPlaneClient {
         ];
         for status in self.rule_cache.cache_statuses() {
             metrics_list.push(proto::Metric {
-                name: "pingwaf_site_cache_used_bytes".to_string(),
+                name: "wafred_site_cache_used_bytes".to_string(),
                 labels: HashMap::from([(
                     "site".to_string(),
                     status.domain.clone(),
@@ -872,7 +895,7 @@ impl ControlPlaneClient {
         channel: Channel,
         reg_response: &proto::RegisterAgentResponse,
     ) -> anyhow::Result<()> {
-        let mut client = ProtoClient::new(channel);
+        let mut client = Self::new_proto_client(channel);
 
         // The control plane decides the heartbeat cadence — its staleness
         // thresholds are derived from the same value — so the interval it
@@ -1032,6 +1055,46 @@ impl ControlPlaneClient {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    // Negotiated downstream TLS posture per site, recorded by
+                    // the proxy on each new handshake.
+                    tls_posture: pingap_core::tls_posture_snapshot()
+                        .into_iter()
+                        .filter_map(|(key, sample)| {
+                            // The handshake callback records by SNI; the
+                            // location forms remain for older samples.
+                            let site_id = key
+                                .strip_suffix("_loc")
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    key.split_once("_route_")
+                                        .map(|(id, _)| id.to_string())
+                                })
+                                .or_else(|| {
+                                    rule_cache
+                                        .get_site_rules(&key)
+                                        .map(|site| site.site_id.to_string())
+                                })?;
+                            Some(proto::TlsPosture {
+                                site_id,
+                                tls_version: sample
+                                    .tls_version
+                                    .unwrap_or_default(),
+                                kx_group: sample.kx_group.unwrap_or_default(),
+                                pq: sample.pq.unwrap_or(false),
+                            })
+                        })
+                        .collect(),
+                    upstream_tls_posture:
+                        pingap_core::upstream_posture_snapshot()
+                            .into_iter()
+                            .map(|sample| proto::UpstreamTlsPosture {
+                                pool_id: sample.pool_id,
+                                kx_group: sample.kx_group.unwrap_or_default(),
+                                pq: sample.pq.unwrap_or(false),
+                            })
+                            .collect(),
+                    tls_backend: pingap_certificate::TLS_BACKEND.to_string(),
+                    pq_available: pingap_certificate::pq_supported(),
                 };
 
                 if hb_tx.send(hb).await.is_err() {
@@ -1211,7 +1274,7 @@ impl ControlPlaneClient {
         agent_id: &str,
     ) -> anyhow::Result<()> {
         let mut sink = GrpcLogSink {
-            client: ProtoClient::new(channel),
+            client: Self::new_proto_client(channel),
             agent_token: self.agent_token.load_full(),
         };
         let mut state = self.log_state.lock().await;
@@ -1330,7 +1393,7 @@ impl ControlPlaneClient {
         channel: Channel,
         agent_id: &str,
     ) -> anyhow::Result<()> {
-        let mut client = ProtoClient::new(channel);
+        let mut client = Self::new_proto_client(channel);
         let agent_token = self.agent_token.load_full();
 
         let flush_interval =
@@ -1569,7 +1632,7 @@ impl ControlPlaneClient {
         &self,
     ) -> anyhow::Result<ProtoClient<Channel>> {
         let channel = self.create_channel().await?;
-        Ok(ProtoClient::new(channel))
+        Ok(Self::new_proto_client(channel))
     }
 
     /// The agent token, or an error when the agent has not registered yet.
@@ -1990,8 +2053,9 @@ fn connection_hint(
 ) -> Option<&'static str> {
     const PLAINTEXT: &str = "server_url uses http:// but the control plane's gRPC port serves TLS (symptom: h2 protocol error / FRAME_SIZE_ERROR); use https:// and set agent.server_ca_cert (or --server-ca-cert) to the control plane certificate";
     const UNKNOWN_ISSUER: &str = "the control plane certificate is not trusted; download it (Settings -> Control plane HTTPS) and set agent.server_ca_cert (or --server-ca-cert)";
+    const CLOCK_SKEW: &str = "the control plane certificate is not valid yet on this node's clock; sync the clock (timedatectl set-ntp true, or chrony/ntpd) — a node behind the control plane rejects the handshake until its clock catches up";
     const NAME_MISMATCH: &str = "the certificate does not name the host in server_url; set agent.server_tls_name to one of its SANs, or dial a name the certificate carries";
-    const UNREACHABLE: &str = "the control plane is unreachable; check server_url, that the gRPC port (9090) is open, and the firewall";
+    const UNREACHABLE: &str = "the control plane is unreachable; check server_url, that the gRPC port (9090 by default) is open, and the firewall. A refused connection also happens when the control plane binds gRPC to 127.0.0.1: publish it with --listen-public (installer) or WAFRED_GRPC_BIND=0.0.0.0 (compose) and allow this node through";
 
     let chain = format!("{error:#}").to_ascii_lowercase();
     let h2_error = chain.contains("frame_size_error")
@@ -2007,6 +2071,13 @@ fn connection_hint(
         || chain.contains("unable to get local issuer")
     {
         return Some(UNKNOWN_ISSUER);
+    }
+    // A control plane certificate whose notBefore is still in the future: the
+    // node's clock is behind, so the handshake is rejected until it catches up.
+    // rustls's Display form is `certificate not valid yet: verification time
+    // …, but certificate is not valid before …`.
+    if chain.contains("not valid yet") || chain.contains("notvalidyet") {
+        return Some(CLOCK_SKEW);
     }
     // rustls's Display form is `certificate not valid for name "…"`; the
     // variant spellings are defensive against a different rustls wording.
@@ -2974,7 +3045,26 @@ mod tests {
             let hint =
                 connection_hint(&err, "https://waf.example.com:9090").unwrap();
             assert!(hint.contains("9090"), "{text}: {hint}");
+            // The control plane's own default (loopback) is the cause an
+            // operator cannot see from the node; the hint has to name it.
+            assert!(hint.contains("listen-public"), "{text}: {hint}");
+            assert!(hint.contains("WAFRED_GRPC_BIND"), "{text}: {hint}");
         }
+    }
+
+    #[test]
+    fn certificate_not_valid_yet_points_at_the_clock() {
+        // rustls's wording when the node's clock is behind the control
+        // plane's, so the pinned certificate's notBefore is still in the
+        // future. Without this branch the hint field is empty.
+        let err = anyhow::anyhow!(
+            "transport error: invalid peer certificate: certificate not \
+             valid yet: verification time 1796341583 (UNIX), but certificate \
+             is not valid before 1796341931 (348 seconds in future)"
+        );
+        let hint =
+            connection_hint(&err, "https://waf.example.com:9090").unwrap();
+        assert!(hint.contains("timedatectl"), "{hint}");
     }
 
     #[test]
@@ -3150,9 +3240,9 @@ mod tests {
 
         let names: Vec<&str> =
             batch.metrics.iter().map(|m| m.name.as_str()).collect();
-        assert!(names.contains(&"pingwaf_requests_total"));
-        assert!(names.contains(&"pingwaf_blocked_requests_total"));
-        assert!(names.contains(&"pingwaf_active_connections"));
+        assert!(names.contains(&"wafred_requests_total"));
+        assert!(names.contains(&"wafred_blocked_requests_total"));
+        assert!(names.contains(&"wafred_active_connections"));
         for metric in &batch.metrics {
             assert!(
                 metric.labels.is_empty(),

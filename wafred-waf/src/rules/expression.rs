@@ -52,6 +52,74 @@ pub enum Expression {
 }
 
 impl Expression {
+    /// Resolve named IP group references using the enabled groups supplied by
+    /// the caller. A missing key is an error so stale/disabled references
+    /// cannot silently change the meaning of a rate-limit rule.
+    pub fn resolve_ip_groups(
+        &mut self,
+        groups: &HashMap<String, Vec<String>>,
+    ) -> Result<()> {
+        fn resolve(
+            expression: &mut Expression,
+            groups: &HashMap<String, Vec<String>>,
+        ) -> Result<()> {
+            match expression {
+                Expression::Field { value, .. } => {
+                    if let Value::IpGroup(key) = value {
+                        let ranges = groups.get(key).ok_or_else(|| {
+                            anyhow!(
+                                "referenced IP group {:?} is unavailable",
+                                key
+                            )
+                        })?;
+                        let mut nets = Vec::with_capacity(ranges.len());
+                        for range in ranges {
+                            let net = IpNet::from_str(range).or_else(|_| {
+                                IpAddr::from_str(range).map(IpNet::from)
+                            }).map_err(|_| {
+                                anyhow!("IP group {:?} contains invalid range {:?}", key, range)
+                            })?;
+                            nets.push(net);
+                        }
+                        *value = Value::CidrSet(nets);
+                    }
+                },
+                Expression::And(left, right) | Expression::Or(left, right) => {
+                    resolve(left, groups)?;
+                    resolve(right, groups)?;
+                },
+                Expression::Not(inner) => resolve(inner, groups)?,
+            }
+            Ok(())
+        }
+
+        resolve(self, groups)
+    }
+
+    /// Group keys referenced by this expression before resolution.
+    pub fn ip_group_keys(&self) -> Vec<&str> {
+        fn collect<'a>(expr: &'a Expression, keys: &mut Vec<&'a str>) {
+            match expr {
+                Expression::Field {
+                    value: Value::IpGroup(key),
+                    ..
+                } => {
+                    keys.push(key);
+                },
+                Expression::Field { .. } => {},
+                Expression::And(left, right) | Expression::Or(left, right) => {
+                    collect(left, keys);
+                    collect(right, keys);
+                },
+                Expression::Not(inner) => collect(inner, keys),
+            }
+        }
+
+        let mut keys = Vec::new();
+        collect(self, &mut keys);
+        keys
+    }
+
     /// Names of the referenced fields that no request provides.
     ///
     /// Parsing accepts them so the data plane keeps loading rules stored
@@ -188,6 +256,8 @@ pub enum Value {
     Set(Vec<String>),
     /// Set of CIDRs, produced when an `in {...}` value is bound to an IP field.
     CidrSet(Vec<IpNet>),
+    /// Stable key of a named IP group, resolved against the active config at evaluation time.
+    IpGroup(String),
     /// Compiled regex plus the original pattern (kept for Debug / logging).
     Regex(Box<Regex>, String),
 }
@@ -200,6 +270,7 @@ impl fmt::Debug for Value {
             Value::Bool(b) => write!(f, "Bool({})", b),
             Value::Set(v) => f.debug_tuple("Set").field(v).finish(),
             Value::CidrSet(v) => f.debug_tuple("CidrSet").field(v).finish(),
+            Value::IpGroup(key) => f.debug_tuple("IpGroup").field(key).finish(),
             Value::Regex(_, p) => write!(f, "Regex({:?})", p),
         }
     }
@@ -546,6 +617,34 @@ impl Parser {
     }
 
     fn parse_value(&mut self, kind: &FieldKind, op: Operator) -> Result<Value> {
+        // Named IP groups are only valid as the RHS of an IP-source membership
+        // comparison. Keep the key as an AST value so it can be resolved
+        // against the site's IP-group snapshot during compilation.
+        if let Token::Ident(name) = self.peek().clone() {
+            if name.eq_ignore_ascii_case("ip.src.group") {
+                if !matches!(kind, FieldKind::IpSrc)
+                    || !matches!(op, Operator::In | Operator::NotIn)
+                {
+                    bail!("ip.src.group() is only valid with 'ip.src in' or 'ip.src not in'");
+                }
+                self.next();
+                if self.next() != Token::LParen {
+                    bail!("expected '(' after ip.src.group");
+                }
+                let key = match self.next() {
+                    Token::Str(key) if !key.trim().is_empty() => key,
+                    Token::Str(_) => bail!("IP group key must not be empty"),
+                    other => {
+                        bail!("expected a quoted IP group key, got {:?}", other)
+                    },
+                };
+                if self.next() != Token::RParen {
+                    bail!("expected ')' after IP group key");
+                }
+                return Ok(Value::IpGroup(key));
+            }
+        }
+
         match self.next() {
             Token::Str(s) => finish_scalar(kind, op, Value::Str(s)),
             Token::Num(n) => finish_scalar(kind, op, Value::Num(n)),
@@ -778,9 +877,11 @@ impl EvalContext<'_> {
 }
 
 /// Resolved value of a field at evaluation time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum FieldValue<'a> {
     Str(&'a str),
+    /// A value assembled for this evaluation (the joined `Cookie` jar).
+    StrOwned(String),
     Num(i64),
     Bool(bool),
     Ip(Option<IpAddr>),
@@ -813,7 +914,34 @@ fn resolve_field<'a>(field: &Field, ctx: &'a EvalContext) -> FieldValue<'a> {
         FieldKind::WafScoreXss => FieldValue::Num(ctx.waf_score_xss as i64),
         FieldKind::WafScoreRce => FieldValue::Num(ctx.waf_score_rce as i64),
         FieldKind::RequestHeader => {
-            match field.index.as_deref().and_then(|n| ctx.header(n)) {
+            let Some(name) = field.index.as_deref() else {
+                return FieldValue::Missing;
+            };
+            // Several `Cookie` fields are one jar (RFC 9113 §8.2.3): join them
+            // exactly the way the clearance-cookie reader does, so a rule
+            // written against `http.cookie` sees every field instead of only
+            // the first one. A single-field request stays byte-identical.
+            if name.eq_ignore_ascii_case("cookie") {
+                let mut joined: Option<String> = None;
+                for (_, value) in ctx
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                {
+                    match joined.as_mut() {
+                        Some(buffer) => {
+                            buffer.push_str("; ");
+                            buffer.push_str(value);
+                        },
+                        None => joined = Some(value.clone()),
+                    }
+                }
+                return match joined {
+                    Some(joined) => FieldValue::StrOwned(joined),
+                    None => FieldValue::Missing,
+                };
+            }
+            match ctx.header(name) {
                 Some(v) => FieldValue::Str(v),
                 None => FieldValue::Missing,
             }
@@ -832,22 +960,34 @@ fn resolve_field<'a>(field: &Field, ctx: &'a EvalContext) -> FieldValue<'a> {
 /// positive operators and `true` for negated ones, mirroring Cloudflare's
 /// "missing field never matches" semantics.
 pub fn evaluate(expr: &Expression, ctx: &EvalContext) -> bool {
-    match expr {
-        Expression::And(a, b) => evaluate(a, ctx) && evaluate(b, ctx),
-        Expression::Or(a, b) => evaluate(a, ctx) || evaluate(b, ctx),
-        Expression::Not(inner) => !evaluate(inner, ctx),
+    evaluate_resolved(expr, ctx).unwrap_or(false)
+}
+
+fn evaluate_resolved(expr: &Expression, ctx: &EvalContext) -> Option<bool> {
+    Some(match expr {
+        Expression::And(a, b) => {
+            evaluate_resolved(a, ctx)? && evaluate_resolved(b, ctx)?
+        },
+        Expression::Or(a, b) => {
+            evaluate_resolved(a, ctx)? || evaluate_resolved(b, ctx)?
+        },
+        Expression::Not(inner) => !evaluate_resolved(inner, ctx)?,
+        Expression::Field {
+            value: Value::IpGroup(_),
+            ..
+        } => return None,
         Expression::Field {
             field,
             operator,
             value,
         } => {
             let fv = resolve_field(field, ctx);
-            apply_operator(fv, *operator, value)
+            apply_operator(&fv, *operator, value)
         },
-    }
+    })
 }
 
-fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
+fn apply_operator(fv: &FieldValue<'_>, op: Operator, value: &Value) -> bool {
     // Missing fields satisfy only negated operators (Cloudflare semantics).
     if matches!(fv, FieldValue::Missing) {
         return op.is_negated();
@@ -855,6 +995,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // IP fields against CidrSet or single IP literal.
     if let FieldValue::Ip(Some(ip)) = fv {
+        let ip = *ip;
         let positive = match value {
             Value::CidrSet(nets) => nets.iter().any(|n| n.contains(&ip)),
             Value::Str(s) => match IpAddr::from_str(s) {
@@ -879,6 +1020,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // Boolean fields.
     if let FieldValue::Bool(b) = fv {
+        let b = *b;
         let expected = match value {
             Value::Bool(e) => *e,
             Value::Str(s) => s.eq_ignore_ascii_case("true"),
@@ -890,6 +1032,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // Numeric fields.
     if let FieldValue::Num(n) = fv {
+        let n = *n;
         match value {
             Value::Num(m) => {
                 let m = *m;
@@ -907,7 +1050,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
             Value::Str(s) => {
                 if let Ok(m) = i64::from_str(s) {
                     return apply_operator(
-                        FieldValue::Num(n),
+                        &FieldValue::Num(n),
                         op,
                         &Value::Num(m),
                     );
@@ -925,7 +1068,8 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // String fields.
     let raw = match fv {
-        FieldValue::Str(s) => s,
+        FieldValue::Str(s) => *s,
+        FieldValue::StrOwned(s) => s.as_str(),
         _ => return op.is_negated(),
     };
 
@@ -1062,6 +1206,82 @@ mod tests {
     }
 
     #[test]
+    fn parses_named_ip_group_reference() {
+        let expr =
+            parse_expression(r#"ip.src in ip.src.group("trusted_networks")"#)
+                .unwrap();
+        match expr {
+            Expression::Field {
+                field,
+                operator: Operator::In,
+                value: Value::IpGroup(key),
+            } => {
+                assert_eq!(field.kind, FieldKind::IpSrc);
+                assert_eq!(key, "trusted_networks");
+            },
+            other => panic!("unexpected AST for named IP group: {other:?}"),
+        }
+
+        let negated =
+            parse_expression(r#"ip.src not in ip.src.group("blocked_ranges")"#)
+                .unwrap();
+        assert!(matches!(
+            negated,
+            Expression::Field {
+                operator: Operator::NotIn,
+                value: Value::IpGroup(ref key),
+                ..
+            } if key == "blocked_ranges"
+        ));
+    }
+
+    #[test]
+    fn unresolved_named_ip_group_does_not_match_under_negation() {
+        assert_eval(r#"ip.src not in ip.src.group("missing")"#, false);
+        assert_eval(r#"not (ip.src in ip.src.group("missing"))"#, false);
+    }
+
+    #[test]
+    fn resolves_named_ip_groups_and_rejects_missing_groups() {
+        let mut expression =
+            parse_expression(r#"ip.src in ip.src.group("trusted_networks")"#)
+                .unwrap();
+        let groups = HashMap::from([(
+            "trusted_networks".to_string(),
+            vec!["192.0.2.0/24".to_string(), "2001:db8::/32".to_string()],
+        )]);
+        expression.resolve_ip_groups(&groups).unwrap();
+        assert!(matches!(
+            expression,
+            Expression::Field {
+                value: Value::CidrSet(ref ranges),
+                ..
+            } if ranges.len() == 2
+        ));
+
+        let mut missing =
+            parse_expression(r#"ip.src not in ip.src.group("disabled_group")"#)
+                .unwrap();
+        assert!(missing.resolve_ip_groups(&groups).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_or_misplaced_ip_group_references() {
+        for expression in [
+            r#"ip.src in ip.src.group()"#,
+            r#"ip.src in ip.src.group("   ")"#,
+            r#"ip.src in ip.src.group("trusted_networks""#,
+            r#"http.host in ip.src.group("trusted_networks")"#,
+            r#"ip.src eq ip.src.group("trusted_networks")"#,
+        ] {
+            assert!(
+                parse_expression(expression).is_err(),
+                "should reject {expression}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_header_lookup() {
         assert_eval(r#"http.request.headers["x-custom"] eq "hello""#, true);
     }
@@ -1134,6 +1354,41 @@ mod tests {
         let dense = vec!["http.host eq \"x\""; MAX_EXPRESSION_TOKENS / 3 + 1]
             .join(" or ");
         assert!(parse_expression(&dense).is_err());
+    }
+
+    /// Several `Cookie` fields are one jar: `http.cookie` must see every
+    /// field, not only the first one (issue #114).
+    #[test]
+    fn cookie_alias_reads_every_cookie_field() {
+        let mut split = TestCtx::new();
+        split.headers = vec![
+            ("cookie".into(), "theme=dark".into()),
+            ("cookie".into(), "session=SECRET-VALUE".into()),
+        ];
+        let ctx = split.ctx();
+        // The needle lives in the second field only.
+        let e = parse_expression(r#"http.cookie contains "session=""#).unwrap();
+        assert!(evaluate(&e, &ctx), "second Cookie field must be visible");
+        // The first field still matches.
+        let e = parse_expression(r#"http.cookie contains "theme=""#).unwrap();
+        assert!(evaluate(&e, &ctx), "first Cookie field must still match");
+
+        // A single field stays byte-identical: the join adds no separator.
+        let mut single = TestCtx::new();
+        single.headers = vec![("cookie".into(), "a=b".into())];
+        let ctx = single.ctx();
+        let e = parse_expression(r#"http.cookie eq "a=b""#).unwrap();
+        assert!(evaluate(&e, &ctx));
+        let e = parse_expression(r#"http.cookie eq "a=b; ""#).unwrap();
+        assert!(!evaluate(&e, &ctx), "no trailing separator for one field");
+
+        // The per-cookie path is unchanged.
+        let e =
+            parse_expression(r#"http.request.cookies["session"] eq "abc123""#)
+                .unwrap();
+        let base = TestCtx::new();
+        let ctx = base.ctx();
+        assert!(evaluate(&e, &ctx));
     }
 
     #[test]

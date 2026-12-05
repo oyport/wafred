@@ -64,7 +64,7 @@ curl -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/oyport/wafred/
 | `cmake` | 较新版本 | 构建 TLS 后端 |
 | PostgreSQL | 14+；本机安装以发行版包名为准（Ubuntu 24.04 是 `postgresql-16`，26.04 是 `postgresql-18`） | 控制面存储，角色需要建表权限 |
 
-缺少 `protoc` 时 `pingwaf-proto` 会静默写入占位文件，随后下游 crate 编译失败——构建前先安装它。
+缺少 `protoc` 时 `wafred-proto` 会静默写入占位文件，随后下游 crate 编译失败——构建前先安装它。
 
 ```bash
 cd web && npm ci && npm run build && cd ..
@@ -111,7 +111,7 @@ wafred agent
 
 Agent 默认接收 API key 所有者的**全部站点**。在 **节点 → 该节点 → 站点范围** 中选择“指定站点”，只向边缘节点下发它需要服务的站点；独立边缘节点通常不应选择控制面自身的控制台站点。
 
-如果控制面是 ACME 签发者，需 **0.32.40+** 才会把内嵌数据面签发的 PEM 同步并推送给 agent。旧控制面只下发 `acme_email`、没有 PEM，每个 agent 会自己发起 HTTP-01，验证请求落到控制面而不是 agent，最终 `acme_failed`。暂不能升级控制面时，可在 agent 单元设置 `PINGAP_DISABLE_ACME=true` 停止重试，并改用上传证书。只有标记为 ACME 签发者的 agent 才会收到 DNS 服务商凭据并发起订单；内嵌 all-in-one 签发者会自动标记，远程签发者需通过 `PATCH /api/v1/agents/{id}` 设置 `{"acme_issuer": true}`。消费型 agent 只使用下发的 PEM，不接触凭据。被标记的远程签发者会通过已认证的控制面通道回传签发的证书，控制面校验指定关系、站点分配、主机名集合与私钥后再分发。
+如果控制面是 ACME 签发者，需 **0.32.40+** 才会把内嵌数据面签发的 PEM 同步并推送给 agent。旧控制面只下发 `acme_email`、没有 PEM，每个 agent 会自己发起 HTTP-01，验证请求落到控制面而不是 agent，最终 `acme_failed`。暂不能升级控制面时，可在 agent 单元设置 `PINGAP_DISABLE_ACME=true` 停止重试，并改用上传证书。只有标记为 ACME 签发者的 agent 才会收到 DNS 服务商凭据并发起订单；内嵌 all-in-one 签发者会自动标记，远程签发者需通过 `PATCH /api/v1/agents/{id}` 设置 `{"acme_issuer": true}`。消费型 agent 只使用下发的 PEM，不接触凭据。被标记的远程签发者会通过已认证的控制面通道回传签发的证书，控制面校验指定关系、站点分配、主机名集合与私钥后再分发。 证书仍处于 pending 的站点会继续使用自动生成的自签证书，订单无法执行也不会让 HTTPS 中断；证书的 `warnings` 会说明原因。
 
 WAFred 支持 Amazon Route 53 的 DNS-01：选择 `dns-01` + `route53`，可用 `acme_dns_config.hosted_zone_id` 指定托管区域，签发进程需具备 AWS 凭证（最简单是 EC2 实例角色）。签发者只需该区域的 `GetHostedZone`、`ListResourceRecordSets`、`ChangeResourceRecordSets`（自动发现还需 `ListHostedZones`），消费型 agent 无需 AWS 权限。安装器会把 `--server-ca-cert` 复制到 `/etc/wafred/grpc-ca.pem`，控制台生成的命令不含 CA / `--server-tls-name`，自签控制面需手动补上。
 

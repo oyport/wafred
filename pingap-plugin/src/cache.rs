@@ -39,13 +39,6 @@ use pingora::cache::predictor::{CacheablePredictor, Predictor};
 use pingora::http::RequestHeader;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use pingwaf_agent::WafredAgent;
-use pingwaf_agent::cache::{
-    CacheRule as AgentCacheRule, CacheTypeCategory, SiteRules as AgentSiteRules,
-};
-use pingwaf_waf::rules::{
-    EvalContext, Expression, FieldKind, evaluate, parse_expression,
-};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -57,6 +50,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tracing::{debug, error, info};
+use wafred_agent::WafredAgent;
+use wafred_agent::cache::{
+    CacheRule as AgentCacheRule, CacheTypeCategory, SiteRules as AgentSiteRules,
+};
+use wafred_waf::rules::{
+    EvalContext, Expression, FieldKind, evaluate, parse_expression,
+};
 
 use crate::host_cache::{HostCacheSweep, touch};
 
@@ -235,9 +235,16 @@ fn collect_request_cookies(
     }
 }
 
-fn compile_cache_rule(rule: &AgentCacheRule) -> Option<CompiledCacheRule> {
-    let expression = parse_expression(&rule.match_expression).ok()?;
-    Some(CompiledCacheRule {
+fn compile_cache_rule(
+    rule: &AgentCacheRule,
+    ip_groups: &HashMap<String, Vec<String>>,
+) -> std::result::Result<CompiledCacheRule, String> {
+    let mut expression = parse_expression(&rule.match_expression)
+        .map_err(|err| err.to_string())?;
+    expression
+        .resolve_ip_groups(ip_groups)
+        .map_err(|err| err.to_string())?;
+    Ok(CompiledCacheRule {
         expression,
         max_ttl: if rule.edge_ttl_seconds > 0 {
             Some(Duration::from_secs(u64::from(rule.edge_ttl_seconds)))
@@ -260,19 +267,26 @@ fn compile_cache_rule(rule: &AgentCacheRule) -> Option<CompiledCacheRule> {
 /// dropped with an error log — one bad rule must not take the site's whole
 /// cache policy down.
 fn build_site_cache_rules(site: &AgentSiteRules) -> SiteCacheRules {
+    // Build the site-scoped lookup once and share it across every cache rule.
+    let ip_groups: HashMap<String, Vec<String>> = site
+        .ip_groups
+        .iter()
+        .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+        .collect();
     let mut requirements = Requirements::default();
     let mut rules = Vec::new();
     for rule in site.cache_rules.iter().filter(|r| r.enabled) {
-        match compile_cache_rule(rule) {
-            Some(compiled) => {
+        match compile_cache_rule(rule, &ip_groups) {
+            Ok(compiled) => {
                 requirements = requirements
                     .union(expression_requirements(&compiled.expression));
                 rules.push(compiled);
             },
-            None => error!(
+            Err(err) => error!(
                 rule = %rule.id,
                 expression = %rule.match_expression,
-                "invalid cache rule expression, rule ignored"
+                error = %err,
+                "invalid cache rule expression or IP group, rule ignored"
             ),
         }
     }
@@ -839,11 +853,11 @@ impl Plugin for Cache {
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
-        // Method attribution (see pingwaf-profiler): the timer books the
+        // Method attribution (see wafred-profiler): the timer books the
         // `cache` module row as well. Fully qualified because `Method` here
         // is `http::Method`.
-        let _profile = pingwaf_profiler::timed_method(
-            pingwaf_profiler::Method::CacheHandleRequest,
+        let _profile = wafred_profiler::timed_method(
+            wafred_profiler::Method::CacheHandleRequest,
         );
 
         // Cache operations only support GET/HEAD for retrieval and PURGE for invalidation
@@ -1156,9 +1170,9 @@ mod tests {
     use pingap_config::PluginConf;
     use pingap_core::{Ctx, PluginStep};
     use pingora::proxy::Session;
-    use pingwaf_proto::control_plane as proto;
     use pretty_assertions::assert_eq;
     use tokio_test::io::Builder;
+    use wafred_proto::control_plane as proto;
 
     /// A site whose cache rules don't match the request must NOT fall back
     /// to the static config and cache the traffic anyway: the plugin is
@@ -1171,6 +1185,9 @@ mod tests {
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -1243,6 +1260,9 @@ purge_ip_list = ["127.0.0.1"]
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -1626,10 +1646,11 @@ purge_ip_list = ["192.168.1.1"]
             site_id: "site-1".into(),
             domain: "example.com".into(),
             alternate_domains: vec![],
-            status: pingwaf_agent::cache::SiteStatus::Active,
+            status: wafred_agent::cache::SiteStatus::Active,
             downstream_timeout_secs: 60,
             waf_config: None,
             rate_limit_rules: vec![],
+            ip_groups: vec![],
             ip_access_rules: vec![],
             geo_config: None,
             cache_rules,
@@ -1642,7 +1663,7 @@ purge_ip_list = ["192.168.1.1"]
             bot_protection: None,
             basic_auth: None,
             observation_mode: false,
-            proxy_trust: pingwaf_agent::cache::ProxyTrustConfig::default(),
+            proxy_trust: wafred_agent::cache::ProxyTrustConfig::default(),
             cache_settings: None,
             response_replace: None,
             ai_crawl: None,
@@ -1703,6 +1724,42 @@ purge_ip_list = ["192.168.1.1"]
     }
 
     #[test]
+    fn cache_rule_expression_matches_named_ip_group() {
+        let mut site = agent_site_rules(vec![cache_rule(
+            r#"ip.src in ip.src.group("trusted_networks")"#,
+            true,
+        )]);
+        site.ip_groups.push(wafred_agent::cache::SiteIpGroup {
+            group_key: "trusted_networks".to_string(),
+            ip_ranges: vec!["203.0.113.0/24".to_string()],
+        });
+        let compiled = build_site_cache_rules(&site);
+        assert_eq!(1, compiled.rules.len());
+
+        let headers = Vec::new();
+        let cookies = Vec::new();
+        let mut member = eval_ctx("/", &headers, &cookies);
+        member.client_ip = "203.0.113.9";
+        member.parsed_ip = Some("203.0.113.9".parse().unwrap());
+        assert!(evaluate(&compiled.rules[0].expression, &member));
+
+        let mut non_member = eval_ctx("/", &headers, &cookies);
+        non_member.client_ip = "198.51.100.7";
+        non_member.parsed_ip = Some("198.51.100.7".parse().unwrap());
+        assert!(!evaluate(&compiled.rules[0].expression, &non_member));
+    }
+
+    #[test]
+    fn cache_rule_with_unknown_ip_group_is_ignored() {
+        let site = agent_site_rules(vec![cache_rule(
+            r#"ip.src in ip.src.group("missing_group")"#,
+            true,
+        )]);
+        let compiled = build_site_cache_rules(&site);
+        assert!(compiled.rules.is_empty());
+    }
+
+    #[test]
     fn test_cache_type_classification() {
         assert_eq!("html", cache_type_of("text/html; charset=utf-8"));
         assert_eq!("html", cache_type_of("application/xhtml+xml"));
@@ -1729,7 +1786,7 @@ purge_ip_list = ["192.168.1.1"]
         assert_eq!(None, compiled.max_file_size);
         assert!(compiled.type_limits.is_empty());
 
-        site.cache_settings = Some(pingwaf_agent::cache::SiteCacheSettings {
+        site.cache_settings = Some(wafred_agent::cache::SiteCacheSettings {
             max_file_size_mb: Some(8),
             type_max_file_size_mb: [
                 ("image".to_string(), 20),
@@ -1738,6 +1795,7 @@ purge_ip_list = ["192.168.1.1"]
             .into_iter()
             .collect(),
             type_policy: None,
+            ..Default::default()
         });
         let compiled = build_site_cache_rules(&site);
         assert_eq!(Some(8 * 1024 * 1024), compiled.max_file_size);
@@ -1751,7 +1809,7 @@ purge_ip_list = ["192.168.1.1"]
 
     #[test]
     fn test_policy_category_compilation() {
-        use pingwaf_agent::cache::{CacheTypeCategory, CacheTypePolicy};
+        use wafred_agent::cache::{CacheTypeCategory, CacheTypePolicy};
 
         let policy = CacheTypePolicy {
             web_assets: Some(CacheTypeCategory {
@@ -1775,10 +1833,11 @@ purge_ip_list = ["192.168.1.1"]
         };
         let site = agent_site_rules(Vec::new());
         let mut site = site;
-        site.cache_settings = Some(pingwaf_agent::cache::SiteCacheSettings {
+        site.cache_settings = Some(wafred_agent::cache::SiteCacheSettings {
             max_file_size_mb: None,
             type_max_file_size_mb: HashMap::new(),
             type_policy: Some(policy),
+            ..Default::default()
         });
         let compiled = build_site_cache_rules(&site);
 

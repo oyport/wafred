@@ -110,7 +110,6 @@ pub mod m20240101_000094_site_path_restrictions;
 pub mod m20240101_000095_access_restriction_paths;
 pub mod m20240101_000095_site_oidc_auth_scope;
 pub mod m20240101_000096_allow_rule_mode_monitor;
-mod m20240101_000096_demo_account;
 pub mod m20240101_000097_path_exception_regex;
 pub mod m20240101_000098_rule_managed_rule_id;
 pub mod m20240101_000099_agent_peer_ip;
@@ -127,6 +126,20 @@ pub mod m20240101_000109_acme_dns_provider_backfill;
 pub mod m20240101_000110_agent_acme_issuer;
 pub mod m20240101_000111_certificate_issuer_agent;
 pub mod m20240101_000112_agent_blocked_ip_manual;
+pub mod m20240101_000113_global_policy_defaults;
+pub mod m20240101_000114_site_image_optimization;
+pub mod m20240101_000115_rate_limit_response_counting;
+pub mod m20240101_000116_rewrite_condition_expr_not_null;
+pub mod m20240101_000117_ip_group_key;
+pub mod m20240101_000118_agent_site_tags;
+pub mod m20240101_000119_site_forwarded_headers;
+pub mod m20240101_000120_site_ssl_pq_mode;
+pub mod m20240101_000121_site_upstream_pool_pq_mode;
+pub mod m20240101_000122_tls_settings;
+pub mod m20240101_000123_site_ssl_tls_posture;
+pub mod m20240101_000124_site_ssl_agent_backend;
+pub mod m20240101_000125_site_response_compression;
+mod m20240101_000126_demo_account;
 
 use sea_orm_migration::prelude::*;
 
@@ -245,7 +258,6 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000095_access_restriction_paths::Migration),
             Box::new(m20240101_000095_site_oidc_auth_scope::Migration),
             Box::new(m20240101_000096_allow_rule_mode_monitor::Migration),
-            Box::new(m20240101_000096_demo_account::Migration),
             Box::new(m20240101_000097_path_exception_regex::Migration),
             Box::new(m20240101_000098_rule_managed_rule_id::Migration),
             Box::new(m20240101_000099_agent_peer_ip::Migration),
@@ -262,6 +274,22 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000110_agent_acme_issuer::Migration),
             Box::new(m20240101_000111_certificate_issuer_agent::Migration),
             Box::new(m20240101_000112_agent_blocked_ip_manual::Migration),
+            Box::new(m20240101_000113_global_policy_defaults::Migration),
+            Box::new(m20240101_000114_site_image_optimization::Migration),
+            Box::new(m20240101_000115_rate_limit_response_counting::Migration),
+            Box::new(
+                m20240101_000116_rewrite_condition_expr_not_null::Migration,
+            ),
+            Box::new(m20240101_000117_ip_group_key::Migration),
+            Box::new(m20240101_000118_agent_site_tags::Migration),
+            Box::new(m20240101_000119_site_forwarded_headers::Migration),
+            Box::new(m20240101_000120_site_ssl_pq_mode::Migration),
+            Box::new(m20240101_000121_site_upstream_pool_pq_mode::Migration),
+            Box::new(m20240101_000122_tls_settings::Migration),
+            Box::new(m20240101_000123_site_ssl_tls_posture::Migration),
+            Box::new(m20240101_000124_site_ssl_agent_backend::Migration),
+            Box::new(m20240101_000125_site_response_compression::Migration),
+            Box::new(m20240101_000126_demo_account::Migration),
         ]
     }
 }
@@ -273,7 +301,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 115);
+        assert_eq!(migrations.len(), 128);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

@@ -1,15 +1,12 @@
-# UPSTREAM.md — WAFred 的来源与上游维护边界
+# UPSTREAM.md — WAFred 的双上游策略与维护边界
 
-WAFred 是独立维护的项目，基于 Apache-2.0 许可的
-[`shuaiZend/PingWAF`](https://github.com/shuaiZend/PingWAF) 代码库继续开发。
-PingWAF 仓库只保留为来源与历史记录，不作为日常同步上游；来源版权、许可
-与致谢保留在本仓库，详见 [NOTICE](./NOTICE)。
+WAFred 是独立维护、保持独立品牌特性的项目，基于 Apache-2.0 许可的
+[`shuaiZend/PingWAF`](https://github.com/shuaiZend/PingWAF) 代码库继续开发，并实行**双上游同步策略**：
 
-PingWAF 本身包含从 [`vicanso/pingap`](https://github.com/vicanso/pingap)
-硬分叉而来的代理层。该 `pingap-*` 代码已为 WAF 场景深度改造（例如
-`pingap-plugin/src/waf.rs` 的请求检测链），因此 pingap 仍是需要按需人工
-移植修复的技术上游。WAFred 不与 pingap 或原 PingWAF 仓库自动合并。
-本文档说明代码来源、模块边界、移植方式与测试归属。
+1. **产品功能上游（`pingwaf-upstream` → `https://github.com/shuaiZend/PingWAF.git`）**：**持续跟进并同步**上游新功能、规则增强与安全修复；但每次同步必须严格保持 WAFred 独立品牌、独立命名空间（`wafred` / `wafred-*` / `WAFRED_*` / `/_wafred/*` / `__wafred_clearance` / `WAFRED-*`）、独立发布版本号（`1.0.x`）与本地安全/部署策略，禁止品牌回退。
+2. **代理底座技术上游（`pingap-upstream` → `https://github.com/vicanso/pingap.git`）**：PingWAF 本身包含从 `vicanso/pingap` 硬分叉并深度改造的 `pingap-*` 代理层（与上游无共同 git 祖先）；WAFred 对 `pingap-upstream` 实行**按需人工移植**安全修复与高价值能力，不直接 `git merge`。
+
+来源版权、许可与致谢完整保留在本仓库，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。本文档说明代码来源、模块边界、双上游同步流程与测试归属。
 
 ## Pingora 归属
 
@@ -20,34 +17,53 @@ PingWAF 本身包含从 [`vicanso/pingap`](https://github.com/vicanso/pingap)
 | 归属 | 模块 | 说明 |
 |---|---|---|
 | **上游继承**（深度改造后维护） | `pingap-{acme,cache,certificate,config,core,discovery,health,imageoptim,location,logger,otel,performance,plugin,proxy,pyroscope,sentry,upstream,util,webhook}` | 反向代理底座：Pingora 生命周期、TLS/ACME、上游 LB、边缘缓存、插件框架及 `pingap-plugin/src/` 下的约 30 个内置插件 |
-| **WAFred 自有** | `wafred-{server,proto,agent,waf,challenge,profiler,system}` | 控制面（Axum API + SeaORM + gRPC 服务）、协议真源、数据面 agent、WAF 检测引擎、挑战子系统、插桩归因与系统观测；内部 Cargo 包名仍为 `pingwaf-*` |
+| **WAFred 自有** | `wafred-{server,proto,agent,waf,challenge,profiler,system,tunnel}` | 控制面（Axum API + SeaORM + gRPC 服务）、协议真源、数据面 agent、WAF 检测引擎、挑战子系统、插桩归因、系统观测与出向隧道；Cargo 包名与源码目录均使用 `wafred-*` |
 | **WAFred 自有** | `web/` | 内嵌管理控制台（WAFred DB-backed 界面；`pingap-*` 配置结构体的管理页属 pingap 兼容模式遗留） |
 | **WAFred 自有** | `src/`（根 bin） | CLI 装配：`wafred`（唯一 WAFred 命令）与 `pingap`（代理兼容模式入口）共用 `src/main.rs` |
 
 继承部分的修改原则：只做 WAFred 需要的最小改动，保持上游代码结构可辨识，便于日后人工对照上游修复。
 
-## 上游同步流程
+## 上游同步流程（双上游策略）
 
-来源 PingWAF 仓库用于对比历史修复与功能，不做自动或周期性同步。每次同步都要以 WAFred 当前代码为准处理命名、数据库迁移、部署标识、权限和安全策略；不得直接覆盖本地品牌改动。
+### A. 同步 `pingwaf-upstream`（产品新功能与安全修复，持续同步）
 
-### 已对比：PingWAF `v0.32.17` → `v0.32.31`（2026-11-17）
+1. 配置并抓取上游（仅拉取，不推送）：
+   ```bash
+   git remote add pingwaf-upstream https://github.com/shuaiZend/PingWAF.git
+   git fetch pingwaf-upstream --tags
+   ```
+2. 在独立同步分支审阅上游差异，按功能/版本执行 `git merge --no-ff` 或分批 `git cherry-pick`：
+   - 任何涉及品牌、路径、环境变量、包名、路由、Cookie、响应头、托管规则 ID、容器镜像、文档仓库链接的变更，**一律以 WAFred 当前命名空间为准**，不得回退为 `pingwaf` / `PINGWAF_*` / `shuaiZend/WAFred`。
+   - 任何数据库迁移必须遵循 append-only 原则，确保编号不与本地迁移冲突，并在临时 PostgreSQL 上跑通 `schema_matches_models` 门禁。
+   - 若上游新增了 workspace crate（如 `tunnel`），必须同步更新 `Dockerfile`、`Dockerfile.perf` 与 `.github/workflows/release.yml`。
+3. 合并/适配完成后**必须依次通过以下门禁**：
+   - `./scripts/check-brand.sh`（品牌防回退、许可完整与 Dockerfile 成员齐备校验）
+   - `make check-docs`（文档链接与 API 路由覆盖）
+   - `make lint`、`make test`（以及涉及 TLS 时的 `make lint-rustls` / `make test-rustls`）
+   - `cd web && npm ci && npm run lint && npm test && npm run build`
+4. 在 `CHANGELOG.md` 与本节记录同步范围（上游 tag/commit 与本地合并 commit）。
 
-- WAFred 1.0.0 的代码状态与 PingWAF `v0.32.17` 最接近；本次检查至来源仓库提交 `f2a40f67`（`v0.32.31`），合并提交为 `7b50c618`。
-- 移入路径范围访问控制、受认证保护且默认关闭的 Agent 自升级、Agent 对端地址/版本展示与访问日志上游状态和 `Server-Timing` 数据。
-- 移入请求扫描资源限制、Passkey/MCP 权限校验、挑战通行凭据 Host 绑定、双栈客户端地址规范化、Agent 快照持久化和 TLS 握手超时等修复。
-- 迁移与托管规则 ID 均按 WAFred 本地编号/命名空间适配；原有 094–096 本地迁移保留，上游新增迁移使用不冲突的唯一标识。WAFred 品牌、演示访问策略、部署路径和外部运行标识以本地版本为准。
+#### 已同步记录
 
-未来来源更新继续**按需人工对比与适配**：
+- **PingWAF `v0.32.17` → `v0.32.31`（2026-11-17，合并提交 `7b50c618`，上游 `f2a40f67`）**：
+  - WAFred 1.0.0 初始基线最接近 PingWAF `v0.32.17`。本次移入路径范围访问控制、受认证保护且默认关闭的 Agent 自升级、Agent 对端地址/版本展示、访问日志上游状态和 `Server-Timing` 数据，以及请求扫描资源限制、Passkey/MCP 权限校验、挑战通行凭据 Host 绑定、双栈客户端地址规范化、Agent 快照持久化和 TLS 握手超时修复。
+- **PingWAF `v0.32.31` → `v0.33.3`（2026-11-27，合并提交 `e932f752`，上游 `7a94c170`，整理至 `6a4b0faf`）**：
+  - 移入出向隧道（重命名为 `wafred-tunnel`）、Amazon Route 53 DNS-01 签发、ASN 流量分析、站点自签证书续期、请求体截断与共享 IP 规则修复，并完成全部自有 crate 与协议标识向 `wafred-*` / `/_wafred/*` / `__wafred_clearance` / `x-wafred-*` 的迁移收尾。
+- **PingWAF `v0.33.3` → `v0.33.27`（2026-12-05，WAFred 1.0.8，同步分支 `codex/pingwaf-sync-v0.33.27`；上游 `bd5e0269`）**：
+  - 纳入上游 168 个提交，包含命名 IP 组与表达式引用、Agent 标签和定向站点下发、后量子 TLS 策略及握手姿态探测、转发头策略、路由错误页、Telegram 通知、响应压缩、图片优化和 Hurricane Electric DNS-01。
+  - 保留 WAFred 的彩虹 DNS、全局策略继承、路径限制、端口池和部署定制；将上游新增的 12 个数据库迁移编号调整为 `114`–`125`，避免覆盖现有迁移，并统一修正新增安装器、CLI、Agent 注册、默认响应头和 crate 引用中的 PingWAF 命名。
+
+### B. 同步 `pingap-upstream`（代理底座安全修复，按需人工移植）
 
 1. 配置并抓取 pingap 技术上游（本地 remote 名为 `pingap-upstream`）：
    `git remote add pingap-upstream https://github.com/vicanso/pingap.git`，
    `git fetch pingap-upstream`，然后定位相关修复：
    `git log pingap-upstream/master --oneline -- <pingap-xxx>/`
 2. 评估该修复对本仓库仍适用（上游与本项目已分化的部分需人工裁决），`git cherry-pick` 或手工移植到对应 `pingap-*` crate。
-3. 搬运后必须跑全量门禁：`make lint`、`make test`，涉及 TLS 的改动另跑 `make lint-rustls` / `make test-rustls`。
+3. 搬运后必须跑全量门禁：`./scripts/check-brand.sh`、`make lint`、`make test`，涉及 TLS 的改动另跑 `make lint-rustls` / `make test-rustls`。
 4. 在 CHANGELOG 记录来源（上游 commit hash）与适配说明。
 
-同步频率：无固定周期；遇到上游安全修复或本仓库依赖的上游缺陷被修复时执行。**不要**将 `upstream/master` 直接 merge 进 `main`——两个项目的产品语义（配置面、发布物、服务名）已经分叉。
+同步频率：无固定周期；遇到上游安全修复或本仓库依赖的上游缺陷被修复时执行。**不要**将 `pingap-upstream/main` 直接 merge 进 `main`——两个项目无共同 git 祖先且产品语义已分叉。
 
 ### 已移植：`oidc` 插件（2026-10）
 
@@ -58,7 +74,7 @@ PingWAF 本身包含从 [`vicanso/pingap`](https://github.com/vicanso/pingap)
   1. `Oidc::new` 的日志不打印 params——上游用 `pingap_config::masked_toml` 脱敏，本地未移植其 420 行的 `secrets.rs`，改为只记 `issuer` / `client_id`（两个 secret 绝不写日志）。
   2. 上游测试用 `JwksSource::with_ec_key`（本地无此方法），测试改为起本地 JWKS HTTP 服务、走真实 fetch 路径。
   3. 上游的 `original_uri` 本地原先缺失，本次一并移植（见上）。
-  4. 新增上游没有的能力：登录失败与 IdP 不可达的**安全事件上报**（`site.oidc_login_failed` / `site.oidc_idp_unavailable`，经 `pingwaf-agent` 的 `SecurityEvent` 通道）及控制面告警桥接（通知开关 `notify_site_oidc_auth`）。
+  4. 新增上游没有的能力：登录失败与 IdP 不可达的**安全事件上报**（`site.oidc_login_failed` / `site.oidc_idp_unavailable`，经 `wafred-agent` 的 `SecurityEvent` 通道）及控制面告警桥接（通知开关 `notify_site_oidc_auth`）。
 
 ### 待移植：上游其余 7 个插件（2026-10 盘点）
 
@@ -90,16 +106,16 @@ PingWAF 本身包含从 [`vicanso/pingap`](https://github.com/vicanso/pingap)
 
 - **对外发布物为 `wafred`**：`release.yml` 只发布 WAFred 二进制和归档，`install.sh` 只安装 `wafred`；systemd 单元名为 `wafred.service`；Docker 镜像为 `ghcr.io/oyport/wafred`。
 - `pingap` bin 是上游兼容模式入口（读取上游风格的 `pingap.toml` 配置、复用 pingap-mode 管理页），**不随 release 发布**，仅用于本地兼容验证；`pingap.service` 已删除，勿再引入。
-- 根 Cargo package 和唯一 WAFred 命令名为 `wafred`。`pingwaf` 命令与 `PINGWAF_*` 环境变量不再接受；systemd 单元、服务账户、配置/数据路径、PostgreSQL 账户/数据库、ES 默认索引前缀和内置规则 ID 全部使用 WAFred 标识。现有 PingWAF 部署不会自动迁移，需按发布说明手动迁移。内部 `pingwaf-*` Rust crate 名，以及 WAFred 1.0.0 已使用的 `/_pingwaf/*` 内置端点、`__pingwaf_clearance` Cookie、`X-PingWAF-Ray` 与 `x-pingwaf-mitigated` 协议头暂时保留，避免破坏既有站点集成。
-- `pingwaf-source` Git remote 只用于查看本项目的来源历史，不用于同步新功能；目标 remote `origin` 指向 `oyport/wafred`。
+- 根 Cargo package、WAFred 自有 crate 和唯一产品命令分别使用 `wafred` / `wafred-*`。旧 `pingwaf` 命令、`PINGWAF_*` 环境变量、目录与数据库标识、规则 ID、`/_pingwaf/*` 内置端点、`__pingwaf_clearance` Cookie 及 PingWAF 协议头均不作为兼容入口；对应产品标识已迁移至 WAFred 命名空间。现有 PingWAF 部署不会自动迁移，需按发布说明手动迁移。继承自 PingAP 的 `pingap-*` 代理 crate 和兼容入口属于技术底座，不作为 WAFred 产品品牌。
+- 推荐配置双上游只读 remote：`pingwaf-upstream`（`https://github.com/shuaiZend/PingWAF.git`）与 `pingap-upstream`（`https://github.com/vicanso/pingap.git`）；目标推送 remote `origin` 指向 `oyport/wafred`。
 
 ## 测试归属
 
-CI 的 `cargo test --workspace` 与 `make test` **同时覆盖**两边，不按归属拆分运行——代理栈与 WAF 在同一请求链上（`pingap-proxy` → `pingap-plugin/waf.rs` → `pingwaf-waf`），拆分运行会造成集成盲区。归属仅用于定位：
+CI 的 `cargo test --workspace` 与 `make test` **同时覆盖**两边，不按归属拆分运行——代理栈与 WAF 在同一请求链上（`pingap-proxy` → `pingap-plugin/waf.rs` → `wafred-waf`），拆分运行会造成集成盲区。归属仅用于定位：
 
 | 改动落在 | 主要验证 | 说明 |
 |---|---|---|
-| `wafred-*`、`web/` | `cargo test -p <crate>` + 前端 `tsc -b` / `vitest run` | WAF/控制面/数据面逻辑，Cargo 包名仍使用 `pingwaf-*` |
+| `wafred-*`、`web/` | `cargo test -p <crate>` + 前端 `tsc -b` / `vitest run` | WAF/控制面/数据面逻辑，WAFred 自有 Cargo 包名使用 `wafred-*` |
 | `pingap-*` | `cargo test -p <crate>` + `make test`（链路集成） | 代理栈行为，注意与 WAF 插件的交互 |
 | 请求链 / TLS / 发布物 | `make test` + `make lint-rustls` + `make test-rustls` | 双 TLS 后端与端到端链路 |
 

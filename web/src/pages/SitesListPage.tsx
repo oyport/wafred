@@ -13,6 +13,7 @@ import {
   X,
   Warning,
   CopySimple,
+  GlobeHemisphereWest,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
 import { Card, CardBody } from '@/components/ui/Card'
@@ -26,9 +27,12 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Pagination } from '@/components/ui/Pagination'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { TlsBadge } from '@/components/ssl/TlsBadge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
+import { globalPoliciesApi, globalPolicyKeys } from '@/api/globalPolicies'
+import { PillMultiSelect } from '@/components/ui/MultiSelect'
 import { ApiError } from '@/api/client'
 import {
   isDomainConflictError,
@@ -42,12 +46,14 @@ import {
   formatDateTimeWithZone,
   formatNumber,
 } from '@/lib/format'
-import type {
-  CloneSiteRequest,
-  CreateSiteRequest,
-  Site,
-  SiteStatus,
-  UpdateSiteRequest,
+import {
+  ALL_GLOBAL_POLICY_SECTIONS,
+  type CloneSiteRequest,
+  type CreateSiteRequest,
+  type GlobalPolicySection,
+  type Site,
+  type SiteStatus,
+  type UpdateSiteRequest,
 } from '@/api/types'
 
 const STATUS_TONE: Record<SiteStatus, BadgeTone> = {
@@ -117,6 +123,11 @@ export function SitesListPage() {
   const [pendingBatchToggle, setPendingBatchToggle] = useState<
     'pause' | 'resume' | null
   >(null)
+  const [batchPolicyOpen, setBatchPolicyOpen] = useState(false)
+  const [batchPolicySections, setBatchPolicySections] = useState<
+    GlobalPolicySection[]
+  >([...ALL_GLOBAL_POLICY_SECTIONS])
+  const [batchPolicyInherit, setBatchPolicyInherit] = useState(true)
   const [pendingDelete, setPendingDelete] = useState<Site | null>(null)
   const [pendingToggle, setPendingToggle] = useState<Site | null>(null)
   // Mobile card list pages client-side; the desktop table keeps its own pager.
@@ -236,10 +247,44 @@ export function SitesListPage() {
     void runBatch('delete', rows, (s) => sitesApi.delete(s.id))
   }
 
+  const applyBatchPolicies = useMutation({
+    mutationFn: () =>
+      globalPoliciesApi.applyInherit({
+        site_ids: selectedIds,
+        sections: batchPolicySections,
+        inherit: batchPolicyInherit,
+      }),
+    onSuccess: (res) => {
+      toast.success(
+        t('globalPolicies.batchApplied', { count: res.updated_sites }),
+      )
+      setBatchPolicyOpen(false)
+      clearSelection()
+      invalidate()
+      void queryClient.invalidateQueries({ queryKey: globalPolicyKeys.all })
+    },
+    onError: (err) => toast.error(localizedErrorMessage(err)),
+  })
+
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: siteKeys.all })
     void queryClient.invalidateQueries({ queryKey: analyticsKeys.all })
+  }
+
+  /** The site just created, while the HTTPS prompt is open. */
+  const [createdSite, setCreatedSite] = useState<Site | null>(null)
+
+  const dismissCreated = () => {
+    const site = createdSite
+    setCreatedSite(null)
+    if (site) navigate(`/sites/${site.id}/basic`)
+  }
+
+  const goToCertificate = (mode: 'acme' | 'manual') => {
+    const site = createdSite
+    setCreatedSite(null)
+    if (site) navigate(`/ssl?site=${site.id}&new=1&mode=${mode}`)
   }
 
   const createSite = useMutation({
@@ -248,7 +293,13 @@ export function SitesListPage() {
       toast.success(t('pages.sites.created'), site.domain)
       closeDialog()
       invalidate()
-      navigate(`/sites/${site.id}/basic`)
+      // A new site always starts on a self-signed leaf. Say so where the
+      // operator lands instead of letting them discover it in a browser.
+      if (site.tls?.serving_self_signed !== false) {
+        setCreatedSite(site)
+      } else {
+        navigate(`/sites/${site.id}/basic`)
+      }
     },
     onError: (err) => {
       // The backend names the exact failure with a stable code (UX-05); show
@@ -653,6 +704,16 @@ export function SitesListPage() {
               )}
             </p>
             <p className="truncate text-xs text-fg-subtle">{r.name}</p>
+            {(r.target_tags?.length ?? 0) > 0 && (
+              <p
+                className="truncate text-xs text-fg-subtle"
+                title={r.target_tags.join(', ')}
+              >
+                {t('pages.sites.deliveryTagsShort', {
+                  tags: r.target_tags.join(', '),
+                })}
+              </p>
+            )}
           </div>
         </div>
       ),
@@ -666,6 +727,26 @@ export function SitesListPage() {
         <Badge tone={STATUS_TONE[r.status as SiteStatus] ?? 'neutral'} dot>
           {t(`status.${r.status}`, r.status)}
         </Badge>
+      ),
+    },
+    {
+      key: 'tls',
+      header: t('pages.sites.https'),
+      // Self-signed first: the sites a browser warns about are the ones the
+      // operator needs to see at a glance.
+      accessor: (r) => (r.tls?.serving_self_signed ? 0 : 1),
+      width: '1%',
+      cell: (r) => (
+        <button
+          type="button"
+          className="cursor-pointer"
+          onClick={(e) => {
+            e.stopPropagation()
+            navigate(`/sites/${r.id}/ssl`)
+          }}
+        >
+          <TlsBadge tls={r.tls} />
+        </button>
       ),
     },
     {
@@ -896,7 +977,19 @@ export function SitesListPage() {
           <span className="font-medium text-fg-strong">
             {t('common.batch.selected', { count: selectedIds.length })}
           </span>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<GlobeHemisphereWest weight="duotone" className="h-4 w-4" />}
+              onClick={() => {
+                setBatchPolicySections([...ALL_GLOBAL_POLICY_SECTIONS])
+                setBatchPolicyInherit(true)
+                setBatchPolicyOpen(true)
+              }}
+            >
+              {t('globalPolicies.batchApplyButton')}
+            </Button>
             <Button size="sm" variant="secondary" icon={<Pause weight="duotone" className="h-4 w-4" />} onClick={() => setPendingBatchToggle('pause')}>
               {t('pages.sites.deactivate')}
             </Button>
@@ -1107,8 +1200,68 @@ export function SitesListPage() {
                   />
                 </div>
               </div>
+              <p className="flex items-start gap-2 rounded-md border border-brand/30 bg-brand-soft/50 px-3 py-2 text-xs text-fg-subtle">
+                <GlobeHemisphereWest
+                  weight="duotone"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-fg-brand-strong"
+                />
+                {t('globalPolicies.newSiteInheritHint')}
+              </p>
             </>
           )}
+        </div>
+      </Dialog>
+
+      {/* Batch global policy inheritance dialog */}
+      <Dialog
+        open={batchPolicyOpen}
+        onClose={applyBatchPolicies.isPending ? () => undefined : () => setBatchPolicyOpen(false)}
+        title={t('globalPolicies.batchApplyTitle')}
+        description={t('globalPolicies.batchApplyDescription', { count: selectedIds.length })}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={applyBatchPolicies.isPending}
+              onClick={() => setBatchPolicyOpen(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={batchPolicySections.length === 0 || selectedIds.length === 0}
+              loading={applyBatchPolicies.isPending}
+              onClick={() => applyBatchPolicies.mutate()}
+            >
+              {t('common.confirm')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <Switch
+            checked={batchPolicyInherit}
+            onCheckedChange={setBatchPolicyInherit}
+            label={
+              batchPolicyInherit
+                ? t('globalPolicies.batchModeInherit')
+                : t('globalPolicies.batchModeDetach')
+            }
+            description={
+              batchPolicyInherit
+                ? t('globalPolicies.batchModeInheritHint')
+                : t('globalPolicies.batchModeDetachHint')
+            }
+          />
+          <PillMultiSelect
+            label={t('globalPolicies.batchSectionsLabel')}
+            options={ALL_GLOBAL_POLICY_SECTIONS.map((sec) => ({
+              value: sec,
+              label: t(`globalPolicies.sectionLabels.${sec}`, { defaultValue: sec }),
+            }))}
+            value={batchPolicySections}
+            onChange={(next) => setBatchPolicySections(next as GlobalPolicySection[])}
+          />
         </div>
       </Dialog>
 
@@ -1252,6 +1405,32 @@ export function SitesListPage() {
             <p className="text-xs text-fg-subtle">{t('pages.sites.alternateDomainsHint')}</p>
           </div>
         </div>
+      </Dialog>
+
+      {/* Post-create HTTPS prompt: every new site starts on a self-signed
+          leaf, so say it here instead of letting the browser do it later. */}
+      <Dialog
+        open={createdSite !== null}
+        onClose={dismissCreated}
+        title={t('pages.siteDetail.createdTitle')}
+        description={createdSite?.domain}
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" onClick={dismissCreated}>
+              {t('pages.siteDetail.configureLater')}
+            </Button>
+            <Button variant="secondary" onClick={() => goToCertificate('manual')}>
+              {t('pages.siteDetail.uploadCertificate')}
+            </Button>
+            <Button variant="primary" onClick={() => goToCertificate('acme')}>
+              {t('pages.siteDetail.applyCertificate')}
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-fg">
+          {t('pages.siteDetail.createdBody')}
+        </p>
       </Dialog>
 
       {/* Pause / resume confirmation */}

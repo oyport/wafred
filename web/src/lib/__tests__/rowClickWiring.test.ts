@@ -22,9 +22,9 @@ describe('row-click wiring', () => {
   })
 
   it('non-Table clickable containers isolate their controls with stopPropagation', () => {
-    // SettingsPage error-page cards: the whole card navigates to the editor,
-    // the enabled Switch inside must not trigger it.
-    expect(src('pages/SettingsPage.tsx')).toMatch(
+    // GlobalErrorPagesCard error-page cards: the whole card navigates to the
+    // editor, the enabled Switch inside must not trigger it.
+    expect(src('components/policies/GlobalErrorPagesCard.tsx')).toMatch(
       /onClick=\{\(e\) => e\.stopPropagation\(\)\}>\s*\n\s*<Switch/,
     )
     // SitesListPage / AgentsPage action cells live in guarded Tables, but they

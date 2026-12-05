@@ -51,6 +51,19 @@ http.request.headers["user-agent"] contains "${jndi:"
 
 运算符：`eq`/`=`/`==`、`ne`/`!=`、`contains`、`not_contains`、`matches`、`in`、`starts_with`、`ends_with`、`lt`、`gt`、`le`、`ge`，以及 `not <op>` 形式。
 
+### 命名 IP 组
+
+在自定义 WAF 规则、限速的过滤与例外表达式、以及缓存规则的匹配表达式中，可以用 IP 组的稳定 `group_key` 引用整组网段：
+
+```text
+ip.src in ip.src.group("trusted_networks-123456781234")
+ip.src not in ip.src.group("blocked_ranges-abcdef123456")
+```
+
+该语法只允许 `ip.src` 配合 `in` / `not in` 使用。组必须处于启用状态，且为全局组或已关联到规则所在站点。重命名组不会改变 `group_key`；迁移 000114 为已有组回填 key，并把该列设为必填、加唯一索引。控制面在保存规则时校验引用，并在规则仍引用某组时拒绝删除、禁用或解绑该组。
+
+使用前请把所有受影响的 agent 升级到首个包含该特性的版本。0.33.14 及更早的 agent 会跳过使用该语法的规则；无法编译组引用时，agent 同样会跳过并记录整条规则——被跳过的拦截规则不再提供任何防护。
+
 ## 托管规则
 
 二进制内置 15 条 `WAFRED-xxxx` 规则，按配置的级别装载。它们覆盖注入族、管理路径暴露、扫描器 UA、禁用方法、JNDI payload 与超长 URI。单条托管规则解析失败只会告警跳过，不会让整个规则包失效。
@@ -74,7 +87,7 @@ http.request.headers["user-agent"] contains "${jndi:"
 
 难度是自适应的：以 `pow_difficulty` 为起点，同一客户端验证失败或请求量超过 `rate_threshold` 时逐步提高（上限 `pow_max_difficulty`），验证通过后回到基础值。签发与验证同时受每 IP 每分钟上限约束（`pow_issue_limit_per_min`、`pow_verify_limit_per_min`）：超过签发上限返回 `429` 页面，超过验证上限则直接拒绝且不消耗待验证的挑战。
 
-挑战等级为 `None`、`NonInteractive`、`Managed`（按请求风险自动选择）与 `Interactive`。工作量证明使用 SHA-256 前导零目标。通过结果存入 `__pingwaf_clearance` Cookie，值为 `base64(payload).base64(HMAC-SHA256)`，并绑定签发它的 Host，因此无法重放到其他域名；同一站点的备用域名也需要分别完成一次质询。
+挑战等级为 `None`、`NonInteractive`、`Managed`（按请求风险自动选择）与 `Interactive`。工作量证明使用 SHA-256 前导零目标。通过结果存入 `__wafred_clearance` Cookie，值为 `base64(payload).base64(HMAC-SHA256)`，并绑定签发它的 Host，因此无法重放到其他域名；同一站点的备用域名也需要分别完成一次质询。
 
 ## Bot 策略
 

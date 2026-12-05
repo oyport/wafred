@@ -9,11 +9,11 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, TimeZone, Utc};
 use dashmap::DashMap;
 use pingap_cache::quota;
-use pingap_core::normalize_host;
+use pingap_core::{normalize_host, ForwardedHeadersMode};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use pingwaf_proto::control_plane as proto;
+use wafred_proto::control_plane as proto;
 
 mod persist;
 
@@ -74,6 +74,27 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 // Serializable cache types (local mirrors of proto types)
 // ─────────────────────────────────────────────────────────────
 
+/// Deployment-wide response Server header policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerHeaderPolicy {
+    Custom(String),
+    Hidden,
+}
+
+fn server_header_policy(
+    value: Option<&proto::ServerHeaderConfig>,
+) -> Option<ServerHeaderPolicy> {
+    match value {
+        Some(config) if config.mode == "custom" => {
+            Some(ServerHeaderPolicy::Custom(config.value.clone()))
+        },
+        Some(config) if config.mode == "hidden" => {
+            Some(ServerHeaderPolicy::Hidden)
+        },
+        _ => None,
+    }
+}
+
 /// Top-level cached state that is swapped atomically.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedRules {
@@ -118,6 +139,13 @@ pub struct CachedRules {
     /// rather than switching every HTTPS origin to strict validation.
     #[serde(default)]
     pub origin_verify_cert: Option<bool>,
+    /// Deployment-wide upstream PQ policy (`prefer`/`require`/`off`) that
+    /// `inherit` pools follow. Empty when the server never sent it.
+    #[serde(default)]
+    pub upstream_pq_mode: String,
+    /// Deployment-wide response Server header policy; None writes wafred.
+    #[serde(default)]
+    pub server_header: Option<ServerHeaderPolicy>,
     /// Deployment-wide static-asset access-log filtering; `None` when the
     /// server never sent it (old control plane) — nothing is then skipped.
     #[serde(default)]
@@ -157,6 +185,8 @@ impl Default for CachedRules {
             global_fail_open: None,
             global_cache: None,
             origin_verify_cert: None,
+            upstream_pq_mode: String::new(),
+            server_header: None,
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             log_settings: None,
@@ -214,6 +244,9 @@ pub struct SiteRules {
     #[serde(default = "default_downstream_timeout_secs")]
     pub downstream_timeout_secs: u32,
     pub waf_config: Option<WafConfig>,
+    /// Enabled named IP groups shared by all site expression consumers.
+    #[serde(default)]
+    pub ip_groups: Vec<SiteIpGroup>,
     pub rate_limit_rules: Vec<RateLimitRule>,
     pub ip_access_rules: Vec<IpAccessRule>,
     pub geo_config: Option<GeoConfig>,
@@ -247,6 +280,10 @@ pub struct SiteRules {
     /// CDN / reverse proxy in front of it.
     #[serde(default)]
     pub proxy_trust: ProxyTrustConfig,
+    /// Outbound client-identity header mode. `None` for snapshots written
+    /// before the field existed: the legacy env default applies.
+    #[serde(default)]
+    pub forwarded_headers: Option<ForwardedHeadersMode>,
     /// Response body replacement policy, compiled into the site's
     /// `sub_filter` plugin. `None` when the site replaces nothing — and for
     /// every snapshot written before the policy existed.
@@ -748,8 +785,25 @@ pub struct RuleOverride {
 
 // ─── Rate Limiting ──────────────────────────────────────────
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiteIpGroup {
+    pub group_key: String,
+    #[serde(default)]
+    pub ip_ranges: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitRule {
+    /// Zero = request counting; one = response counting.
+    #[serde(default)]
+    pub counting_mode: i32,
+    /// Upstream HTTP status codes counted in response mode.
+    #[serde(default)]
+    pub response_status_codes: Vec<u32>,
+    /// Separate enable flag keeps response rules disabled
+    /// when a legacy agent reads the persisted JSON snapshot.
+    #[serde(default)]
+    pub response_enabled: bool,
     pub id: String,
     pub name: String,
     pub expression: String,
@@ -768,6 +822,17 @@ pub struct RateLimitRule {
     pub mitigation_timeout_seconds: u32,
     pub enabled: bool,
     pub priority: u32,
+}
+
+impl RateLimitRule {
+    /// Effective enabled state for the supported counting mode.
+    pub fn is_enabled(&self) -> bool {
+        match self.counting_mode {
+            0 => self.enabled,
+            1 => self.response_enabled,
+            _ => false,
+        }
+    }
 }
 
 // ─── IP Access ──────────────────────────────────────────────
@@ -836,6 +901,9 @@ pub struct GeoConfig {
     pub path: String,
     #[serde(default = "default_match_type")]
     pub match_type: String,
+    /// IPs / CIDRs that bypass the geo + ASN restriction.
+    #[serde(default)]
+    pub exempt_ips: Vec<String>,
 }
 
 // ─── Cache Rules ────────────────────────────────────────────
@@ -921,6 +989,24 @@ pub struct SiteCacheSettings {
     pub type_max_file_size_mb: HashMap<String, u32>,
     #[serde(default)]
     pub type_policy: Option<CacheTypePolicy>,
+    /// Image optimization policy; `None` = never configured.
+    #[serde(default)]
+    pub image_optimization: Option<ImageOptimization>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_compression_enabled: bool,
+}
+
+/// Per-site image optimization, mirrored from `SiteCacheSettings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImageOptimization {
+    pub enabled: bool,
+    /// Output formats (`webp`, `avif`).
+    pub formats: Vec<String>,
+    pub png_quality: u32,
+    pub jpeg_quality: u32,
+    pub avif_quality: u32,
+    pub webp_quality: u32,
+    pub avif_speed: u32,
 }
 
 /// One content family of a site's extension-based cache policy.
@@ -1292,6 +1378,10 @@ pub struct SslConfig {
     /// predates the flag, when turning mTLS on always required one.
     #[serde(default)]
     pub mtls_require_client_cert: Option<bool>,
+    /// Downstream post-quantum policy: `prefer`, `require` or `off`. Empty
+    /// (a cache written before the field) is treated as `prefer`.
+    #[serde(default)]
+    pub pq_mode: String,
     /// Downstream protocol switches. `None` (a cache written by an older
     /// control plane) means both protocols stay on.
     #[serde(default)]
@@ -1349,6 +1439,10 @@ pub struct UpstreamConfig {
     /// direct (the edge dials the address itself).
     #[serde(default)]
     pub tunnel_id: String,
+    /// Upstream post-quantum policy: `inherit` (default), `prefer`,
+    /// `require` or `off`. Empty on caches written before the field.
+    #[serde(default)]
+    pub pq_mode: String,
     #[serde(default)]
     pub is_default: bool,
 }
@@ -1873,7 +1967,7 @@ impl RuleCache {
         // converting a bundle and rebuilding the domain index is accounted
         // separately from the proxy path.
         let _sync =
-            pingwaf_profiler::timed_method(pingwaf_profiler::Method::AgentSync);
+            wafred_profiler::timed_method(wafred_profiler::Method::AgentSync);
         let site_id = bundle.site_id.clone();
         let previous_timeout = self
             .inner
@@ -1887,7 +1981,7 @@ impl RuleCache {
             .sites
             .get(site_id.as_str())
             .map(|site| site.host_bindings.clone());
-        let mut converted = Self::convert_bundle(bundle);
+        let mut converted = Self::convert_bundle(bundle, &HashMap::new());
         // A rule bundle does not carry site-level fields. Preserve the value
         // learned from the full SiteConfig instead of resetting it to 60 on
         // every incremental rule sync.
@@ -1920,6 +2014,7 @@ impl RuleCache {
             .global_cache
             .as_ref()
             .map(|gc| Arc::new(Self::convert_global_cache(gc)));
+        let server_header = server_header_policy(bundle.server_header.as_ref());
 
         // Swap in updated rules
         self.inner.rcu(|current| {
@@ -1974,6 +2069,8 @@ impl RuleCache {
             if let Some(origin_verify_cert) = bundle.origin_verify_cert {
                 updated.origin_verify_cert = Some(origin_verify_cert);
             }
+            // New control planes send an explicit mode, including default.
+            updated.server_header = server_header.clone();
             // Log settings are sticky: a bundle without `log_settings` (an
             // old control plane, or a server that failed to read its
             // retention row) keeps the last known value instead of clearing
@@ -2073,6 +2170,10 @@ impl RuleCache {
         let mut global_fail_open = None;
         let mut global_cache = None;
         let mut origin_verify_cert = None;
+        let mut server_header = config
+            .server_header
+            .as_ref()
+            .and_then(|value| server_header_policy(Some(value)));
         let mut log_settings = None;
         // The tunnel policy rides in every bundle exactly like the failover
         // registry, but it used to be merged only by `update_from_bundle`.
@@ -2082,6 +2183,13 @@ impl RuleCache {
         // per-site push happened to arrive.
         let mut tunnels: Option<Arc<Vec<TunnelConfig>>> = None;
         let mut tunnel_settings = None;
+        // Compact bundles carry every group's ranges once; each site's
+        // `ip_group_keys` resolves against this map.
+        let top_level_groups: HashMap<String, Vec<String>> = config
+            .ip_groups
+            .iter()
+            .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+            .collect();
         let mut prepared_sites: HashMap<Arc<str>, Arc<SiteRules>> =
             HashMap::with_capacity(config.sites.len());
         let mut prepared_domain_index: HashMap<Arc<str>, Arc<str>> =
@@ -2101,6 +2209,10 @@ impl RuleCache {
                     .as_ref()
                     .map(|gc| Arc::new(Self::convert_global_cache(gc)));
                 origin_verify_cert = bundle.origin_verify_cert;
+                if config.server_header.is_none() {
+                    server_header =
+                        server_header_policy(bundle.server_header.as_ref());
+                }
                 log_settings = bundle
                     .log_settings
                     .as_ref()
@@ -2121,7 +2233,8 @@ impl RuleCache {
                     });
             }
 
-            let mut site_rules = Self::convert_bundle(bundle);
+            let mut site_rules =
+                Self::convert_bundle(bundle, &top_level_groups);
             // Override domain from site-level field
             if !site.domain.is_empty() {
                 site_rules.domain = Arc::from(site.domain.as_str());
@@ -2168,6 +2281,14 @@ impl RuleCache {
                 last_hop_only: site.trust_last_hop,
                 trusted_ranges: site.trusted_proxy_ranges.clone(),
             };
+            site_rules.forwarded_headers = match site.forwarded_headers {
+                1 => Some(ForwardedHeadersMode::Append),
+                2 => Some(ForwardedHeadersMode::Replace),
+                3 => Some(ForwardedHeadersMode::Off),
+                // Unspecified: the bundle predates the field; keep the
+                // legacy env-controlled behaviour.
+                _ => None,
+            };
 
             // The domain index shares the site id Arc across all of the
             // site's domains instead of duplicating it per entry.
@@ -2198,9 +2319,13 @@ impl RuleCache {
             if let Some(cache) = &global_cache {
                 updated.global_cache = Some(Arc::clone(cache));
             }
+            if config.server_header.is_some() || !config.sites.is_empty() {
+                updated.server_header = server_header.clone();
+            }
             if let Some(verify_cert) = origin_verify_cert {
                 updated.origin_verify_cert = Some(verify_cert);
             }
+            updated.upstream_pq_mode = config.upstream_pq_mode.clone();
             if let Some(ls) = &log_settings {
                 updated.log_settings = Some(Arc::clone(ls));
             }
@@ -2313,6 +2438,13 @@ impl RuleCache {
     /// Get all cached site rules (snapshot).
     pub fn all_sites(&self) -> Arc<CachedRules> {
         self.inner.load_full()
+    }
+
+    /// Current deployment-wide Server header policy; `None` means the
+    /// built-in `wafred` stamp. Read per response by the data plane, so a
+    /// bundle update applies without a restart.
+    pub fn server_header(&self) -> Option<ServerHeaderPolicy> {
+        self.inner.load().server_header.clone()
     }
 
     /// Get current config hash for delta sync. Cheap: clones the `Arc`, not
@@ -3271,7 +3403,36 @@ impl RuleCache {
     // ─── Proto Conversion ───────────────────────────────────
 
     /// Convert a proto RuleBundle into local SiteRules.
-    fn convert_bundle(bundle: &proto::RuleBundle) -> SiteRules {
+    ///
+    /// `top_level_groups` carries the deduplicated `SiteConfig.ip_groups` of a
+    /// compact bundle; a legacy bundle carries its own `ip_groups` and leaves
+    /// the map empty.
+    fn convert_bundle(
+        bundle: &proto::RuleBundle,
+        top_level_groups: &HashMap<String, Vec<String>>,
+    ) -> SiteRules {
+        let resolved_groups = if bundle.ip_group_keys.is_empty() {
+            bundle
+                .ip_groups
+                .iter()
+                .map(|group| SiteIpGroup {
+                    group_key: group.group_key.clone(),
+                    ip_ranges: group.ip_ranges.clone(),
+                })
+                .collect()
+        } else {
+            bundle
+                .ip_group_keys
+                .iter()
+                .map(|key| SiteIpGroup {
+                    group_key: key.clone(),
+                    ip_ranges: top_level_groups
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect()
+        };
         SiteRules {
             site_id: Arc::from(bundle.site_id.as_str()),
             domain: Arc::from(""), // Will be set from Site if available
@@ -3281,6 +3442,7 @@ impl RuleCache {
             status: default_site_status(),
             downstream_timeout_secs: default_downstream_timeout_secs(),
             waf_config: bundle.waf.as_ref().map(Self::convert_waf_config),
+            ip_groups: resolved_groups,
             rate_limit_rules: bundle
                 .rate_limit_rules
                 .iter()
@@ -3289,7 +3451,9 @@ impl RuleCache {
             ip_access_rules: bundle
                 .ip_access_rules
                 .iter()
-                .map(Self::convert_ip_access_rule)
+                .map(|rule| {
+                    Self::convert_ip_access_rule(rule, top_level_groups)
+                })
                 .collect(),
             geo_config: bundle.geo.as_ref().map(Self::convert_geo_config),
             cache_rules: bundle
@@ -3332,6 +3496,7 @@ impl RuleCache {
                 .map(Self::convert_basic_auth),
             observation_mode: bundle.observation_mode,
             proxy_trust: ProxyTrustConfig::default(),
+            forwarded_headers: None,
             cache_settings: bundle
                 .cache_settings
                 .as_ref()
@@ -3437,6 +3602,25 @@ impl RuleCache {
             max_file_size_mb: s.max_file_size_mb,
             type_max_file_size_mb: s.type_max_file_size_mb.clone(),
             type_policy: s.type_policy.as_ref().map(Self::convert_type_policy),
+            image_optimization: s
+                .image_optimization
+                .as_ref()
+                .map(Self::convert_image_optimization),
+            response_compression_enabled: s.response_compression_enabled,
+        }
+    }
+
+    fn convert_image_optimization(
+        p: &proto::ImageOptimization,
+    ) -> ImageOptimization {
+        ImageOptimization {
+            enabled: p.enabled,
+            formats: p.formats.clone(),
+            png_quality: p.png_quality,
+            jpeg_quality: p.jpeg_quality,
+            avif_quality: p.avif_quality,
+            webp_quality: p.webp_quality,
+            avif_speed: p.avif_speed,
         }
     }
 
@@ -3512,6 +3696,8 @@ impl RuleCache {
 
     fn convert_rate_limit_rule(r: &proto::RateLimitRule) -> RateLimitRule {
         RateLimitRule {
+            counting_mode: r.counting_mode,
+            response_status_codes: r.response_status_codes.clone(),
             id: r.id.clone(),
             name: r.name.clone(),
             expression: r.expression.clone(),
@@ -3534,16 +3720,28 @@ impl RuleCache {
             threshold: r.threshold,
             action: WafAction::from(r.action),
             mitigation_timeout_seconds: r.mitigation_timeout_seconds,
-            enabled: r.enabled,
+            enabled: r.counting_mode == 0 && r.enabled,
+            response_enabled: r.counting_mode == 1 && r.response_enabled,
             priority: r.priority,
         }
     }
 
-    fn convert_ip_access_rule(r: &proto::IpAccessRule) -> IpAccessRule {
+    fn convert_ip_access_rule(
+        r: &proto::IpAccessRule,
+        top_level_groups: &HashMap<String, Vec<String>>,
+    ) -> IpAccessRule {
+        let ip_ranges = if r.ip_ranges.is_empty() && !r.group_key.is_empty() {
+            top_level_groups
+                .get(&r.group_key)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            r.ip_ranges.clone()
+        };
         IpAccessRule {
             id: r.id.clone(),
             name: r.name.clone(),
-            ip_ranges: r.ip_ranges.clone(),
+            ip_ranges,
             action: IpAccessAction::from(r.action),
             note: r.note.clone(),
             enabled: r.enabled,
@@ -3562,6 +3760,7 @@ impl RuleCache {
             action: WafAction::from(g.action),
             path: g.path.clone(),
             match_type: path_match_type(g.match_type),
+            exempt_ips: g.exempt_ips.clone(),
         }
     }
 
@@ -3770,6 +3969,7 @@ impl RuleCache {
             always_use_https: s.always_use_https,
             enabled: s.enabled,
             max_tls_version: s.max_tls_version.clone(),
+            pq_mode: s.pq_mode.clone(),
             self_signed: s.self_signed,
             mtls_enabled: s.mtls_enabled,
             mtls_client_ca: s.mtls_client_ca.clone(),
@@ -3789,6 +3989,7 @@ impl RuleCache {
     fn convert_upstream_config(u: &proto::UpstreamConfig) -> UpstreamConfig {
         UpstreamConfig {
             name: u.name.clone(),
+            pq_mode: u.pq_mode.clone(),
             peers: u
                 .peers
                 .iter()
@@ -3902,6 +4103,55 @@ impl RuleCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The control plane's bool must survive the proto -> agent cache
+    /// conversion; the cached-rules bundle is what `src/wafred.rs` reads
+    /// when it decides whether to attach the compression plugin.
+    #[test]
+    fn response_compression_reaches_the_agent_cache() {
+        let proto = proto::SiteCacheSettings {
+            response_compression_enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            RuleCache::convert_site_cache_settings(&proto)
+                .response_compression_enabled
+        );
+        assert!(
+            !RuleCache::convert_site_cache_settings(
+                &proto::SiteCacheSettings::default()
+            )
+            .response_compression_enabled
+        );
+    }
+
+    #[test]
+    fn server_header_policy_maps_the_control_plane_modes() {
+        use wafred_proto::control_plane::ServerHeaderConfig;
+        let config = |mode: &str, value: &str| ServerHeaderConfig {
+            mode: mode.to_string(),
+            value: value.to_string(),
+        };
+        assert_eq!(None, server_header_policy(None));
+        assert_eq!(
+            None,
+            server_header_policy(Some(&config("default", ""))),
+            "default must fall back to the built-in WAFred stamp"
+        );
+        assert_eq!(
+            Some(ServerHeaderPolicy::Custom("edge-1".to_string())),
+            server_header_policy(Some(&config("custom", "edge-1")))
+        );
+        assert_eq!(
+            Some(ServerHeaderPolicy::Hidden),
+            server_header_policy(Some(&config("hidden", "ignored")))
+        );
+        assert_eq!(
+            None,
+            server_header_policy(Some(&config("unknown", "x"))),
+            "an unknown mode is ignored rather than guessed"
+        );
+    }
 
     /// A `sites.json` written before origin pools existed carries none of the
     /// new fields; it must still load.
@@ -4050,6 +4300,8 @@ mod tests {
     #[test]
     fn cached_rules_clone_shares_the_heavy_fields() {
         let rules = CachedRules {
+            server_header: None,
+            upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             sites: HashMap::new(),
@@ -4547,6 +4799,7 @@ mod tests {
                 .unwrap();
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "site".to_string(),
@@ -4564,6 +4817,7 @@ mod tests {
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 0,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash".to_string(),
                 ..Default::default()
@@ -4599,6 +4853,7 @@ mod tests {
         // connector with `Unauthenticated` and never recover on its own.
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "site-1".to_string(),
@@ -4666,9 +4921,11 @@ mod tests {
             // Old control planes omit the field; prost decodes it as 0 and
             // the agent must resolve that to 60 rather than 0/1.
             downstream_timeout_secs: 0,
+            forwarded_headers: 0,
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![
                     site("site-1", "a.example.com"),
                     site("site-2", "b.example.com"),
@@ -4684,6 +4941,7 @@ mod tests {
         // cached rules.
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![site("site-1", "a.example.com")],
                 ..Default::default()
             })
@@ -4707,6 +4965,7 @@ mod tests {
         let hash_before = cache.config_hash();
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 config_hash: "empty".to_string(),
                 ..Default::default()
             })
@@ -4726,6 +4985,7 @@ mod tests {
                 .unwrap();
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     host_bindings: vec![],
                     id: "site-1".to_string(),
@@ -4743,6 +5003,7 @@ mod tests {
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 180,
+                    forwarded_headers: 0,
                 }],
                 ..Default::default()
             })
@@ -4785,6 +5046,7 @@ mod tests {
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![site("site-a", "a.example.com")],
                 ..Default::default()
             })
@@ -4848,9 +5110,11 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![
                     site("site-exact", "app.example.com"),
                     site("site-wild", "*.example.com"),
@@ -4912,6 +5176,8 @@ mod tests {
     #[test]
     fn new_format_roundtrips() {
         let cached = CachedRules {
+            server_header: None,
+            upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             sites: [(
@@ -4924,6 +5190,7 @@ mod tests {
                     status: SiteStatus::Paused,
                     downstream_timeout_secs: 60,
                     waf_config: None,
+                    ip_groups: Vec::new(),
                     rate_limit_rules: Vec::new(),
                     ip_access_rules: Vec::new(),
                     geo_config: None,
@@ -4935,6 +5202,7 @@ mod tests {
                     oidc: None,
                     observation_mode: false,
                     proxy_trust: ProxyTrustConfig::default(),
+                    forwarded_headers: None,
                     cache_settings: None,
                     ssl_config: None,
                     path_exceptions: Vec::new(),
@@ -4952,6 +5220,7 @@ mod tests {
                         algo: "hash:header:x-user".to_string(),
                         sni: "origin.example.com".to_string(),
                         verify_cert: Some(false),
+                        pq_mode: String::new(),
                         address_family: "auto".to_string(),
                         is_default: true,
                     }],
@@ -5095,6 +5364,7 @@ mod tests {
                 status: SiteStatus::Active,
                 downstream_timeout_secs: 60,
                 waf_config: None,
+                ip_groups: Vec::new(),
                 rate_limit_rules: Vec::new(),
                 ip_access_rules: Vec::new(),
                 geo_config: None,
@@ -5124,6 +5394,7 @@ mod tests {
                 oidc: None,
                 observation_mode: false,
                 proxy_trust: ProxyTrustConfig::default(),
+                forwarded_headers: None,
                 cache_settings: None,
                 response_replace: None,
                 ai_crawl: None,
@@ -5131,6 +5402,8 @@ mod tests {
         };
         let store = |global_space_mb: Option<u32>, quota_mb: u32| {
             cache.inner.store(Arc::new(CachedRules {
+                server_header: None,
+                upstream_pq_mode: String::new(),
                 tunnels: Arc::new(Vec::new()),
                 tunnel_settings: None,
                 sites: [(DOMAIN.into(), site(quota_mb))].into_iter().collect(),
@@ -5172,6 +5445,53 @@ mod tests {
         assert_eq!(quota::configured_quota_mb(DOMAIN), None);
     }
 
+    /// Compact bundles carry the group ranges once in `SiteConfig.ip_groups`
+    /// and reference them by key from the site and its access rules.
+    #[test]
+    fn compact_bundle_resolves_top_level_ip_groups() {
+        let mut groups = HashMap::new();
+        groups.insert("shield".to_string(), vec!["10.0.0.0/8".to_string()]);
+        let bundle = proto::RuleBundle {
+            ip_group_keys: vec!["shield".to_string()],
+            ip_access_rules: vec![proto::IpAccessRule {
+                id: "rule".to_string(),
+                name: "rule".to_string(),
+                group_key: "shield".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rules = RuleCache::convert_bundle(&bundle, &groups);
+        assert_eq!(rules.ip_groups.len(), 1);
+        assert_eq!(rules.ip_groups[0].group_key, "shield");
+        assert_eq!(
+            rules.ip_groups[0].ip_ranges,
+            vec!["10.0.0.0/8".to_string()]
+        );
+        assert_eq!(
+            rules.ip_access_rules[0].ip_ranges,
+            vec!["10.0.0.0/8".to_string()]
+        );
+    }
+
+    /// Legacy bundles keep their per-site ranges and are unaffected by the
+    /// (empty) top-level map.
+    #[test]
+    fn legacy_bundle_keeps_per_site_ip_groups() {
+        let bundle = proto::RuleBundle {
+            ip_groups: vec![proto::IpGroupSnapshot {
+                group_key: "old".to_string(),
+                ip_ranges: vec!["10.1.0.0/16".to_string()],
+            }],
+            ..Default::default()
+        };
+        let rules = RuleCache::convert_bundle(&bundle, &HashMap::new());
+        assert_eq!(
+            rules.ip_groups[0].ip_ranges,
+            vec!["10.1.0.0/16".to_string()]
+        );
+    }
+
     #[test]
     fn proto_conversion_carries_status_and_new_fields() {
         let site = proto::Site {
@@ -5200,10 +5520,13 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
         assert_eq!(SiteStatus::from_proto(site.status), SiteStatus::Paused);
-        let rules =
-            RuleCache::convert_bundle(site.rules.as_ref().expect("bundle"));
+        let rules = RuleCache::convert_bundle(
+            site.rules.as_ref().expect("bundle"),
+            &HashMap::new(),
+        );
         let ssl = rules.ssl_config.as_ref().expect("ssl config");
         assert_eq!(ssl.mtls_revoked_fingerprints, vec!["ab".to_string()]);
         assert_eq!(ssl.mtls_organization, "acme");
@@ -5237,9 +5560,12 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
-        let rules =
-            RuleCache::convert_bundle(site.rules.as_ref().expect("bundle"));
+        let rules = RuleCache::convert_bundle(
+            site.rules.as_ref().expect("bundle"),
+            &HashMap::new(),
+        );
         let ssl = rules.ssl_config.as_ref().expect("ssl config");
         assert!(ssl.mtls_enabled);
         assert!(!ssl.mtls_requires_cert());
@@ -5694,5 +6020,98 @@ mod tests {
                 "{name} must be tightened from 0644, got {mode:o}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod response_rate_cache_tests {
+    use super::*;
+
+    fn fixture() -> RateLimitRule {
+        serde_json::from_value(serde_json::json!({
+            "id": "rl-compatibility",
+            "name": "Compatibility test",
+            "expression": "",
+            "characteristics": ["ip"],
+            "period_seconds": 60,
+            "threshold": 30,
+            "action": "block",
+            "mitigation_timeout_seconds": 300,
+            "enabled": true,
+            "priority": 100
+        }))
+        .unwrap()
+    }
+
+    /// Simulate the enabled field read by an older agent
+    /// that does not understand response counting.
+    #[derive(Deserialize)]
+    struct LegacyRule {
+        enabled: bool,
+    }
+
+    #[test]
+    fn response_rate_cache_old_snapshot_defaults_to_request() {
+        let rule = fixture();
+
+        assert_eq!(rule.counting_mode, 0);
+        assert!(rule.response_status_codes.is_empty());
+        assert!(!rule.response_enabled);
+        assert!(rule.is_enabled());
+    }
+
+    #[test]
+    fn response_rate_cache_enabled_response_is_legacy_safe() {
+        let mut rule = fixture();
+
+        rule.counting_mode = 1;
+        rule.response_status_codes = vec![404];
+        rule.enabled = false;
+        rule.response_enabled = true;
+
+        let bytes = serde_json::to_vec(&rule).unwrap();
+
+        let legacy: LegacyRule = serde_json::from_slice(&bytes).unwrap();
+
+        assert!(!legacy.enabled);
+
+        let restored: RateLimitRule = serde_json::from_slice(&bytes).unwrap();
+
+        assert!(restored.is_enabled());
+        assert_eq!(restored.counting_mode, 1);
+        assert_eq!(restored.response_status_codes, vec![404]);
+    }
+
+    #[test]
+    fn response_rate_cache_disabled_response_stays_disabled() {
+        let mut rule = fixture();
+
+        rule.counting_mode = 1;
+        rule.response_status_codes = vec![404];
+        rule.enabled = false;
+        rule.response_enabled = false;
+
+        assert!(!rule.is_enabled());
+    }
+
+    #[test]
+    fn response_rate_cache_unknown_mode_is_disabled() {
+        let mut rule = fixture();
+
+        rule.counting_mode = 99;
+        rule.enabled = true;
+        rule.response_enabled = true;
+
+        assert!(!rule.is_enabled());
+    }
+
+    #[test]
+    fn response_rate_cache_request_mode_ignores_response_flag() {
+        let mut rule = fixture();
+
+        rule.enabled = false;
+        rule.response_enabled = true;
+
+        assert!(!rule.is_enabled());
     }
 }

@@ -553,6 +553,8 @@ A new site starts with HTTPS enabled and a **self-signed certificate** the contr
   "name": "My Site",
   "domain": "example.com",
   "alternate_domains": ["*.example.com"],
+  "target_tags": ["region:hk"],
+  "forwarded_headers": "append",
   "upstream_address": "10.0.1.50:3000",
   "upstream_name": "origin",
   "upstream_tls": false,
@@ -561,7 +563,29 @@ A new site starts with HTTPS enabled and a **self-signed certificate** the contr
 }
 ```
 
-**Response (201):** Site object.
+`target_tags` names the agent-tag clusters the site is delivered to. When
+non-empty, the tag match outranks each agent's own site scope: every agent
+carrying **any** of the tags receives the site's whole bundle (rules, routes,
+TLS posture and certificate). Empty (the default) keeps the per-agent
+behaviour. Tags are normalised like the agent's (lowercase, `[a-z0-9._:-]`,
+max 64 chars, 32 per site); a change re-pushes the site to the agents that
+gained it and pushes a fresh bundle to the agents that lost it.
+
+**Response (201):** Site object (including `target_tags` and
+`forwarded_headers`).
+
+`forwarded_headers` selects what the origin receives as the client identity:
+
+- `append` (default) — the trusted `X-Forwarded-For` chain plus the peer, with
+  untrusted prefixes dropped, plus `X-Real-IP` and
+  `X-Forwarded-Proto/Host/Port`;
+- `replace` — the inbound `X-Forwarded-For` is discarded and replaced with the
+  single client IP the proxy resolved;
+- `off` — the inbound `X-Forwarded-For`, `X-Real-IP` and `Forwarded` are
+  removed and nothing is sent.
+
+This is independent of the site's `trust_proxy_headers` settings, which decide
+whether an inbound header is believed for the WAF, rate limiter and logs.
 
 ### GET /sites/{site_id}/host-bindings
 
@@ -614,6 +638,9 @@ Update site fields, including the status that pauses and resumes a site:
 Only the fields present in the body are touched. `alternate_domains` replaces
 the whole list when present; `[]` clears it. Changing `domain` or
 `alternate_domains` re-runs the cross-site hostname checks above.
+`target_tags` likewise replaces the delivery clusters; `[]` restores the
+per-agent site scope. `forwarded_headers` replaces the outbound mode
+(`append`, `replace` or `off`).
 
 Reverse-proxy trust fields: set `trust_proxy_headers: true` when the site is
 behind a CDN/reverse proxy and `trusted_header` names the header the client IP
@@ -1277,6 +1304,19 @@ uploading a certificate before adding its hostname, or for a site that serves
 it through another edge, are legitimate workflows, and refusing the save would
 take HTTPS down over a warning. An empty array means "checked, nothing wrong".
 
+A second, independent warning covers issuance rather than hostnames:
+
+```json
+"warnings": ["no ACME issuer agent serves this site; the order will never run — mark an agent as an issuer or upload the certificate"]
+```
+
+It is present only on an ACME-managed row that has no stored PEM (`status:
+pending`) while no agent that serves the site may run an order — a remote agent
+is a consumer unless it is marked `acme_issuer`, and the edge strips the ACME
+material from every bundle it sends to a consumer. The site is **not** without
+TLS in that state: it keeps serving the generated self-signed leaf until an
+issuer is designated or the PEM is uploaded.
+
 ### POST /sites/{site_id}/certificates
 
 Add a certificate (manual upload or ACME request).
@@ -1306,7 +1346,7 @@ Add a certificate (manual upload or ACME request).
 ```
 
 `acme_challenge_type` is `http-01` or `dns-01`; `acme_dns_provider` is one of
-`cloudflare`/`cf`, `route53`, `aliyun`/`ali`, `dnspod`/`tencent`, or `huawei`
+`cloudflare`/`cf`, `route53`, `aliyun`/`ali`, `dnspod`/`tencent`, `huawei`, or `he`
 for managed DNS-01. Unknown providers, `manual` with `dns-01`, and a Route 53
 row without `dns-01` are rejected with `400`; a migration clears provider
 values the data plane never supported (`digitalocean`, `cloudxns`, `manual`)
@@ -1320,6 +1360,13 @@ and only needs `GetHostedZone`, `ListResourceRecordSets` and
 `ChangeResourceRecordSets` on the zone; discovery additionally needs
 `ListHostedZones`. A failed order reports the Route 53 error code in the
 certificate event.
+
+With `he` (Hurricane Electric), use `dns-01` and set `acme_dns_config` to
+`{"username":"user@example.com","password":"$ENV:HE_Password"}`.
+Use a dedicated dns.he.net account. The issuer reads a value prefixed with
+`$ENV:` from its environment. A literal password is stored in clear text and
+can appear in API responses and backups. The form-based provider is best-effort
+and cannot use accounts with two-factor authentication.
 
 `acme_issuer_agent_id` (optional) pins the certificate to one issuer agent.
 The agent must already be marked `acme_issuer=true` and serve the
@@ -1913,6 +1960,9 @@ List registered agents.
       "process_rss_bytes": 268435456,
       "status": "online",
       "status_reason": null,
+      "config_hash": "0123456789abcdef",
+      "expected_config_hash": "0123456789abcdef",
+      "config_in_sync": true,
       "logs_dropped": 0,
       "last_heartbeat": "2024-01-01T12:00:00Z",
       "last_seen": "2024-01-01T12:00:00Z",
@@ -1926,6 +1976,13 @@ List registered agents.
   "total": 1
 }
 ```
+
+`config_in_sync` compares the hash the agent reports (`config_hash`) with the
+one this control plane last issued (`expected_config_hash`). `false` means the
+pushed bundle was never applied — for example the agent could not decode it —
+and the node keeps serving its previous configuration; the Agents page shows
+this as **Configuration not applied**. `expected_config_hash` is `null` right
+after a control-plane restart, before a bundle is issued.
 
 `status` is `online`, `degraded` or `offline`. A node is `degraded` while its
 data plane could not apply the configuration it last received: it keeps
@@ -2020,20 +2077,27 @@ the previous one as `<exe>.prev`, and then re-exec. See
 
 ### POST /agents/enroll
 
-Mint an agent API key and get back the command line that brings a node
-online. Any account with write access (non-viewer). The agent registers
-itself over gRPC on first connect, so running the returned command is all
-that is needed for the node to appear in `GET /agents`.
+Mint an agent API key and get back the command that brings a node online. Any
+account with write access (non-viewer). The agent registers itself over gRPC on
+first connect, so running the returned command is all that is needed for the
+node to appear in `GET /agents`.
 
 **Request:**
 ```json
 {
-  "name": "edge-01"
+  "name": "edge-01",
+  "server_url": "https://waf.example.com:9090"
 }
 ```
 
 `name` is optional — it labels the minted key in `GET /keys` and defaults to
 `agent-enrollment-<timestamp>`. Max `100` characters.
+
+`server_url` is optional — the gRPC endpoint the node dials. Omitted, it is the
+host the operator reached the dashboard on plus the configured gRPC port. A
+value must be a bare `http(s)://host[:port]` (the port defaults to `9090`); a
+path, query, credentials, whitespace or shell metacharacter is rejected with
+`400`, because the address is embedded in a copy-pasted shell command.
 
 **Response (201):**
 ```json
@@ -2041,7 +2105,11 @@ that is needed for the node to appear in `GET /agents`.
   "key_id": "uuid",
   "token": "pwk_…",
   "server_url": "https://waf.example.com:9090",
-  "install_command": "curl -fsSL …/install.sh | sudo bash -s -- --mode agent --server-url https://waf.example.com:9090 --api-key pwk_…"
+  "install_command": "cat > /tmp/wafred-cp-ca.pem <<'WAFRED_CP_CA_EOF'\n-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\nWAFRED_CP_CA_EOF\ncurl -fsSL …/install.sh | sudo bash -s -- --mode agent --server-url https://waf.example.com:9090 --server-ca-cert /tmp/wafred-cp-ca.pem --server-tls-name wafred --api-key pwk_…",
+  "certificate_source": "self_signed",
+  "certificate_sans": ["localhost", "127.0.0.1", "::1", "wafred"],
+  "server_ca_pem": "-----BEGIN CERTIFICATE-----\n…",
+  "server_tls_name": "wafred"
 }
 ```
 
@@ -2075,12 +2143,14 @@ address, and/or the ACME issuer scope. Requires write access (non-viewer).
 {
   "display_name": "edge-01 (backup)",
   "tunnel_ingress_addr": "edge1.example.com:9443",
-  "acme_issuer": true
+  "acme_issuer": true,
+  "tags": ["region:hk", "role:edge"]
 }
 ```
 
 **Response (200):** the updated agent object (same shape as the list
-items), with `display_name` / `tunnel_ingress_addr` reflecting the new values.
+items), with `display_name` / `tunnel_ingress_addr` / `tags` reflecting the
+new values.
 
 Rules:
 
@@ -2103,6 +2173,11 @@ Rules:
   issuer is marked automatically. A remote agent that should issue must be
   marked here; a change takes effect immediately and is re-pushed to the node.
   The response carries `acme_issuer` on every agent read.
+- `tags` (array of strings) replaces the whole tag list; `[]` clears it and
+  an absent field leaves it alone. Tags are lowercased, trimmed and
+  deduplicated, limited to 64 characters from `[a-z0-9._:-]`, at most 32 per
+  agent. A change re-pushes the node's bundle: a site with matching
+  `target_tags` starts (or stops) reaching it.
 - At most `100` characters; control characters are rejected (`display_name
   must be at most 100 characters` / `display_name must not contain control
   characters`).
@@ -2213,6 +2288,26 @@ Semantics worth knowing before you reach for it:
   `log_batch_size` batch, so the flush never turns into an unbounded send
   loop. An entry is given up only when the control plane refuses it on its
   own while storing others from the same batch.
+
+### GET /tags
+
+The tag vocabulary with counts, for the agent and site editors. Requires
+authentication; an admin sees the whole deployment, a user only the agents of
+their API keys and their own sites.
+
+**Response (200):**
+```json
+{
+  "items": [
+    { "tag": "region:hk", "agent_count": 3, "site_count": 2 },
+    { "tag": "role:edge", "agent_count": 5, "site_count": 0 }
+  ]
+}
+```
+
+Tags are normalised on write (lowercase, `[a-z0-9._:-]`, 1–64 characters, at
+most 32 per agent or site). The endpoint only aggregates: renaming a tag is
+editing the rows that carry it.
 
 ---
 
@@ -3115,6 +3210,8 @@ permission.
   "max_file_size_mb": 16,
   "type_limits": {"html": 8, "image": 16},
   "cache_type_policy": null,
+  "image_optimization": null,
+  "response_compression_enabled": false,
   "global_max_file_size_mb": 16,
   "effective_max_file_size_mb": 16,
   "cache_enabled": true,
@@ -3129,6 +3226,8 @@ permission.
 | `max_file_size_mb` | Site-level single-file cap in MiB; `null` follows the global ceiling. |
 | `type_limits` | Per-content-type single-file caps in MiB, keyed by `html/css/js/image/font/media/other`; a missing key follows `max_file_size_mb`. |
 | `cache_type_policy` | The extension-based category presets (see the chapter intro); `null` when unconfigured — the site then relies solely on its cache rules. |
+| `image_optimization` | Per-site image optimization policy: `enabled`, `formats` (`webp`/`avif`), `png_quality`, `jpeg_quality`, `avif_quality`, `webp_quality` (100 = lossless), `avif_speed`. `null` = never configured; `enabled: false` is a deliberate off. |
+| `response_compression_enabled` | Whether the edge compresses eligible responses for clients that advertise a supported encoding. Defaults to `false`. |
 | `global_max_file_size_mb` | The global single-file ceiling every site-level value is clamped against. |
 | `effective_max_file_size_mb` | The resolved cap this site actually enforces: `min(global, max_file_size_mb?)`. |
 | `cache_enabled` / `rule_count` / `enabled_rule_count` | Whether any cache rule of the site is enabled, and how many rules exist / are enabled. |
@@ -3147,6 +3246,8 @@ override.
 | `max_file_size_mb` | 1 MiB up to `global_max_file_size_mb`. |
 | `type_limits` | Every key must be one of `html`, `css`, `js`, `image`, `font`, `media`, `other`; every value between 1 MiB and the site cap (the new value when both change in one request). |
 | `cache_type_policy` | The five fixed families `web_assets`, `image`, `media`, `other`, `html`. |
+| `image_optimization` | `enabled` plus `formats` (a subset of `webp`/`avif`; at least one when enabled), `png_quality`/`jpeg_quality`/`avif_quality`/`webp_quality` in 1-100 and `avif_speed` in 1-10. An unsupported format is a `400`, not a silent drop. |
+| `response_compression_enabled` | Set to `true` to enable edge compression or `false` to disable it. This setting works independently of cache rules. |
 
 Validation failures return `400`: a TTL above 2592000 seconds, an enabled
 family with a zero edge TTL, an extension outside 1-16 lowercase
@@ -3944,8 +4045,12 @@ rest when `WAFRED_SECRET_KEY` is set.
 ```
 
 `kind` is one of `email`, `wecom`, `dingtalk`, `webhook` (the generic one
-POSTs the full event payload as JSON). `events` lists the subscribed event
-types — an empty list subscribes to all of
+POSTs the full event payload as JSON) or `telegram`. Telegram messages are
+plain text (no `parse_mode`, so `<`, `*` and `_` in an alert body are not
+interpreted as markup), go to the fixed `api.telegram.org` endpoint — there
+is no configurable URL — and are truncated at Telegram's 4096 UTF-16-unit
+limit; HTTP 429 is reported as a rate limit and is not retried.
+`events` lists the subscribed event types — an empty list subscribes to all of
 `agent.offline`, `agent.online`, `agent.resource`,
 `control_plane.resource`, `cert.renewal_failed`, `cert.expiring`,
 `cert.expired`, `config.sync_failed`, `site.failover_changed`,
@@ -3960,11 +4065,16 @@ save time — a broken channel is refused with `400` instead of failing at the
 first alert: `email` requires `smtp_host`, `from` and a non-empty `to` list
 (optional `smtp_port` default 465, `smtp_user`, `smtp_pass`, `tls`: `ssl`
 default / `starttls` / `none`); `wecom`, `dingtalk` and `webhook` require a
-non-empty `config.url`. An unknown `kind` or an unknown event type answers
+non-empty `config.url`; `telegram` requires `config.bot_token` (ASCII
+letters, digits, `_` and `-`, shaped like `<numeric bot id>:<secret>`) and
+`config.chat_id` (a numeric chat ID such as `-1001234567890` or an
+`@channelusername`; `0` and non-integers are refused), with an optional
+`config.message_thread_id` (positive integer, for forum topics). An unknown
+`kind` or an unknown event type answers
 `400 bad_request` naming the accepted values.
 
-Secret keys (`smtp_pass`, `secret`, `secret_token`) never come back in plain
-text: responses carry `__REDACTED__` in their place.
+Secret keys (`smtp_pass`, `secret`, `secret_token`, `bot_token`) never come
+back in plain text: responses carry `__REDACTED__` in their place.
 
 ### GET /notifications/channels/{channel_id}
 
@@ -4264,9 +4374,28 @@ verifier/CDN ranges as static snapshots, seeded on first start — and `url`
 groups pull a plain-text or CIDR list over HTTP. Both are refreshed
 automatically by a daily background job (`subscription_enabled: false` opts
 out); `last_synced_at` and `last_sync_error` report the last run. Fetched lines that are not a valid IP address or CIDR are skipped during a sync instead of being stored. Range
-changes propagate: sites that use the group for access rules, route gating,
-bot verification or proxy trust get their configuration re-pushed
-immediately.
+changes propagate to sites that use the group for access rules, route gating,
+bot verification, proxy trust or expressions.
+
+`IpGroup.group_key` is a read-only key generated by the server. It stays the
+same when the group is renamed. Migration 000114 backfills existing groups,
+makes the field required and creates a unique index.
+
+Custom WAF expressions, rate-limit filters and exceptions, and cache match
+expressions can use `ip.src in ip.src.group("key")` and
+`ip.src not in ip.src.group("key")`. Use `ip.src.group(...)` only on the
+right-hand side of `in` or `not in` with `ip.src` on the left. Only enabled
+global groups and enabled groups linked to the rule's site are available.
+Group membership is resolved when the agent compiles the rule. The group's
+standalone allow/block action does not determine the rule's action.
+
+The rule APIs reject expressions referencing a missing, disabled, out-of-scope
+or invalid group. Remove expression references before deleting, disabling or
+unlinking a group from a site that uses it. If invalid configuration reaches an
+agent, it logs a compilation error and skips the whole rule, including rules
+that would otherwise block traffic. Before using the syntax, upgrade every
+affected agent to the first release containing this feature or later. Agents
+on 0.33.14 and older cannot parse it and skip the rule.
 
 Subscription fetches refuse to contact non-public networks. Three layers apply
 (`wafred-server/src/subscription.rs`):
@@ -4295,6 +4424,12 @@ Subscription fetches refuse to contact non-public networks. Three layers apply
 `POST /ip-groups/{group_id}/sync`) require write access (`admin`) — viewer and
 auditor accounts receive `403`.
 
+### GET /sites/{site_id}/ip-groups
+
+Returns an array containing `name`, `group_key` and `is_global` for the
+enabled groups available to the site. The caller must have read access to
+the site.
+
 ### GET /ip-groups
 
 List IP groups (paginated), each with a `site_count`.
@@ -4315,6 +4450,7 @@ List IP groups (paginated), each with a `site_count`.
     {
       "id": "uuid",
       "name": "Cloudflare",
+      "group_key": "cloudflare-123456781234",
       "description": "Official Cloudflare IP ranges, refreshed daily from api.cloudflare.com.",
       "ip_ranges": ["173.245.48.0/20"],
       "action": "block",
@@ -4339,7 +4475,7 @@ List IP groups (paginated), each with a `site_count`.
 
 ### POST /ip-groups
 
-Create an IP group (up to 10000 ranges). Requires write access (`admin`).
+Create an IP group (up to 250000 ranges). Requires write access (`admin`).
 
 Every `ip_ranges` entry is trimmed, deduplicated and must be a valid IP address or CIDR (e.g. `203.0.113.7` or `198.51.100.0/24`); anything else — `10.0.0.0/33`, `2001:db8::/129`, `10.0.0.0/abc` — is rejected with `400` and a message naming the offending value. The same validation applies to `PUT /ip-groups/{group_id}`.
 
@@ -4363,7 +4499,7 @@ Get an IP group with its `site_count`.
 
 ### PUT /ip-groups/{group_id}
 
-Update an IP group (all fields optional). Requires write access (`admin`).
+Update an IP group (all fields optional). Requires write access (`admin`). Omitting `ip_ranges` leaves the stored ranges unchanged — the console relies on that for subscription groups, whose ranges the sync scheduler owns.
 
 ### DELETE /ip-groups/{group_id}
 
@@ -4386,7 +4522,7 @@ Replace the site associations of a per-site group. Refused with `400` for global
 
 ### POST /ip-groups/{group_id}/sync
 
-Trigger an immediate subscription sync from `source_url`. Requires write access (`admin`). On success the fetched ranges replace the stored ones; on failure the previous ranges are kept, the error is recorded in `last_sync_error`, and the API returns `502`.
+Trigger an immediate subscription sync from `source_url`. Requires write access (`admin`). On success the fetched ranges replace the stored ones; on failure the previous ranges are kept, the error is recorded in `last_sync_error`, and the API returns `502`. A source returning more than 250000 ranges is rejected the same way, so a group the sync stores stays editable.
 
 **Response (200):**
 ```json
@@ -4877,7 +5013,7 @@ plain-text rejection into the unified JSON error envelope with the
 | `tls_fingerprint_check` | TLS fingerprint check |
 | `base_difficulty` | Proof-of-work difficulty (leading zero bits) a quiet visitor solves, 4–28; default `20` |
 | `max_difficulty` | Ceiling the difficulty rises to under request/failure pressure, 4–28 and `>= base_difficulty`; default `24` |
-| `issue_limit_per_min` | Challenge pages issued per host+IP per 60-second window, 1–1000000; default `120`. Over it the edge answers `429` with `x-pingwaf-mitigated: block` |
+| `issue_limit_per_min` | Challenge pages issued per host+IP per 60-second window, 1–1000000; default `120`. Over it the edge answers `429` with `x-wafred-mitigated: block` |
 | `verify_limit_per_min` | Solution submissions accepted per host+IP per 60-second window, 1–1000000; default `300`. Over it verification fails closed with `429` and the pending nonce is left untouched |
 
 `base_difficulty`/`max_difficulty` drive adaptive proof of work: the difficulty
@@ -5258,6 +5394,100 @@ edit.
 `verify_cert` is required; a body without it is rejected with `400`.
 
 **Response (200):** the updated row, same shape as `GET`.
+
+### GET /settings/tls
+
+The deployment-wide post-quantum TLS defaults, stored as a single row.
+Administrators only.
+
+- `downstream_pq_mode` is the policy a new site starts with when it does not
+  choose its own (`prefer`, `require` or `off`).
+- `upstream_pq_mode` is the policy every origin pool with `pq_mode: inherit`
+  follows.
+
+The row is created with both values set to `prefer` on first read.
+
+**Response (200):**
+```json
+{
+  "id": 1,
+  "downstream_pq_mode": "prefer",
+  "upstream_pq_mode": "prefer",
+  "updated_at": "2026-12-04T00:00:00Z"
+}
+```
+
+### PUT /settings/tls
+
+Set the deployment-wide post-quantum defaults. Administrators only. Either or
+both fields may be supplied; a body with neither is rejected with `400`, and
+an unknown mode (including `inherit`, which is pool-level only) is rejected
+with `400`. The upstream value rides inside every rule bundle, so a change
+pushes fresh bundles to the agents immediately.
+
+**Request:**
+```json
+{
+  "downstream_pq_mode": "prefer",
+  "upstream_pq_mode": "require"
+}
+```
+
+**Response (200):** the updated row, same shape as `GET`.
+
+### GET /settings/server-header
+
+The deployment-wide `Server` response header policy. Administrators only. It
+applies to every edge listener (HTTP and HTTPS) on every connected agent; the
+value rides in the rule bundle and in the site configuration, so an agent with
+zero sites still receives it.
+
+Three modes:
+
+| Mode | Response |
+|------|----------|
+| `default` | `Server: wafred`. |
+| `custom` | The configured `value`. |
+| `hidden` | No `Server` header at all. |
+
+**Response (200):**
+```json
+{
+  "mode": "default",
+  "value": ""
+}
+```
+
+The row is created on first read (no migration: it lives in
+`instance_settings` under `response.server_header`). An unparsable stored value
+degrades to `default`.
+
+### PUT /settings/server-header
+
+Set the global `Server` header policy. Administrators only. A successful write
+pushes fresh bundles to the agents immediately; the data plane reads the policy
+per response, so the new value applies to the next request on both listeners —
+no restart, no per-listener edit.
+
+**Request:**
+```json
+{
+  "mode": "custom",
+  "value": "edge-1"
+}
+```
+
+| Field | Rules |
+|-------|-------|
+| `mode` | `default`, `custom` or `hidden`; anything else is a `400`. |
+| `value` | Required only for `custom`: 1-256 bytes, valid HTTP header characters (a control character or a value that cannot be a header value is a `400`). Ignored otherwise. |
+
+`custom` values are applied after the response plugins, so neither the origin
+nor a plugin can override them; switching back to `default` restores
+`Server: wafred`, and `hidden` removes any value the origin sent. All three
+modes take effect on the next request.
+
+**Response (200):** the updated setting, same shape as `GET`.
 
 ### GET /settings/api-protection
 
@@ -6477,7 +6707,7 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 ### GET /system/profile
 
 Wall-clock time and memory attribution by module and method — pure Rust
-instrumentation (`pingwaf-profiler`), not a sampled profile: module-level
+instrumentation (`wafred-profiler`), not a sampled profile: module-level
 atomic counters plus compile-time-registered method timers on instrumented
 hot paths. No sampling, no stack unwinding, no allocator hook, no external
 tool or image. Counters are cumulative since process start; take two
@@ -6741,3 +6971,83 @@ The control plane's own access log has its own window,
 `access_log_retention_days` on `GET/PUT /settings/api-protection` (default
 `30` days). The scheduled sweep enforces it; an ad-hoc `DELETE /logs/purge`
 without `site_id` trims it with the same `older_than_days` as the site logs.
+
+---
+
+## Global Policy Defaults
+
+Deployment-wide default policies stored in the single-row `global_policy_defaults`
+table (`id = 1`). Sites may opt into inheriting any supported policy section via
+per-site `inherit_global` (or `proxy_trust_inherit_global`,
+`downstream_timeout_inherit_global`, `tls_policy_inherit_global`,
+`cache_type_policy_inherit_global`) flags instead of maintaining duplicate copies.
+
+- **New sites** created via `POST /sites` start with inheritance enabled across
+  every supported section.
+- **Existing sites** default to `inherit_global = false` on migration so live
+  production configurations never change unexpectedly.
+- **Resolution** happens inside `wafred-server` (both REST views and gRPC rule
+  bundles), so agents always receive the final effective values with zero
+  protocol changes.
+- **Per-site safety**: `challenge.under_attack_mode` and SSL certificate/mTLS
+  bindings always remain site-specific and are never overridden globally.
+
+### GET /policies/defaults
+
+Return the current deployment-wide default policy sections (`waf`, `challenge`,
+`bot`, `ai_crawl`, `geo`, `proxy_trust`, `downstream_timeout_secs`, `tls`,
+`cache_type_policy`), together with live `inheritance_stats` counting how many
+sites currently inherit each section. Readable by any authenticated user.
+
+### PUT /policies/defaults
+
+Partially update one or more global default policy sections. Requires write
+permission (`admin` or write-capable API key). Omitted sections keep their
+current stored values. Every updated section is validated with the same rules as
+its per-site endpoint, and saving pushes fresh rule bundles to every registered
+agent immediately.
+
+**Request:**
+```json
+{
+  "waf": {
+    "waf_enabled": true,
+    "mode": "block",
+    "paranoia_level": 2,
+    "advanced_mode": false,
+    "body_stage_timeout_secs": 30,
+    "monitor_categories": [],
+    "monitor_stacks": [],
+    "monitor_managed_rules": []
+  },
+  "downstream_timeout_secs": 60
+}
+```
+
+### POST /policies/apply-inherit
+
+Batch-switch selected sites between inheriting global defaults (`inherit: true`)
+and maintaining independent site-level copies (`inherit: false`, snapshotting
+current global defaults into each site's row before detaching).
+
+**Request:**
+```json
+{
+  "site_ids": ["11111111-1111-1111-1111-111111111111"],
+  "sections": ["all"],
+  "inherit": true
+}
+```
+
+Supported section values: `"all"`, `"waf"`, `"challenge"`, `"bot"`, `"ai_crawl"`,
+`"geo"`, `"proxy_trust"`, `"downstream_timeout"`, `"tls"`, `"cache_type_policy"`,
+`"failover"`, `"origin_verify_cert"`.
+
+**Response (200):**
+```json
+{
+  "updated_sites": 1,
+  "sections": ["waf", "challenge", "bot", "ai_crawl", "geo", "proxy_trust", "downstream_timeout", "tls", "cache_type_policy", "failover", "origin_verify_cert"],
+  "inherit": true
+}
+```

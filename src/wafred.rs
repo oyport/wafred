@@ -41,10 +41,10 @@ use crate::upstreams::{new_upstream_provider, try_init_upstreams};
 use pingap_acme::new_lets_encrypt_service;
 use pingap_config::{
     BasicConf, CertificateConf, LocationConf, PingapConfig, PingapTomlConfig,
-    PluginConf, ServerConf as PingapServerConf, UpstreamConf,
+    PluginConf, ServerConf as PingapServerConf, ServerHeader, UpstreamConf,
     normalize_dns_provider,
 };
-use pingap_core::BackgroundTaskService;
+use pingap_core::{BackgroundTaskService, ForwardedHeadersMode};
 use pingap_proxy::{
     AppContext, Server as ProxyServer, ServerConf, parse_from_conf,
 };
@@ -52,23 +52,24 @@ use pingap_upstream::new_upstream_health_check_task;
 use pingora::server;
 use pingora::server::configuration::Opt;
 use pingora::services::background::background_service;
-use pingwaf_agent::cache::{
-    CachedRules, CustomErrorPage, HealthCheckConfig, HostPortBinding,
-    OidcConfig, ResponseReplaceConfig, RuleCache, SslConfig,
-};
-use pingwaf_agent::config::AgentConfig;
-#[cfg(not(feature = "edge"))]
-use pingwaf_server::ServerConfig;
 use tracing::{debug, error, info, warn};
+use wafred_agent::cache::{
+    CachedRules, CustomErrorPage, HealthCheckConfig, HostPortBinding,
+    OidcConfig, ResponseReplaceConfig, RuleCache, ServerHeaderPolicy,
+    SslConfig,
+};
+use wafred_agent::config::AgentConfig;
+#[cfg(not(feature = "edge"))]
+use wafred_server::ServerConfig;
 
 /// Stable tracing target for the shared startup and data-plane logs.
 ///
 /// Without an explicit target, tracing uses the module path: the full binary
-/// reports `pingwaf::pingwaf`, while the agent-only binary (whose crate is
-/// `pingwaf_agent`) would report `pingwaf_agent::pingwaf`. That breaks log
-/// filters, alerts and dashboards keyed on `pingwaf::`, so both builds use the
+/// reports `wafred::wafred`, while the agent-only binary (whose crate is
+/// `wafred_agent`) would report `wafred_agent::wafred`. That breaks log
+/// filters, alerts and dashboards keyed on `wafred::`, so both builds use the
 /// full binary's target.
-const LOG_TARGET: &str = "pingwaf::pingwaf";
+const LOG_TARGET: &str = "wafred::wafred";
 
 /// The operating mode for WAFred.
 pub enum RunMode {
@@ -85,7 +86,7 @@ pub enum RunMode {
 static AGENT_RESTART_NOTIFY: tokio::sync::Notify =
     tokio::sync::Notify::const_new();
 
-async fn install_agent_restart_handler(agent: &pingwaf_agent::WafredAgent) {
+async fn install_agent_restart_handler(agent: &wafred_agent::WafredAgent) {
     agent
         .set_restart_handler(|graceful| {
             info!(graceful, "agent process restart requested by control plane");
@@ -174,7 +175,7 @@ pub(crate) fn agent_config_from_opts(opts: &AgentOpts) -> AgentConfig {
         reconnect_initial_delay_ms: 1000,
         reconnect_max_delay_ms: 60000,
         fail_open: opts.fail_open,
-        probe_interval_secs: pingwaf_agent::probe::DEFAULT_INTERVAL_SECS,
+        probe_interval_secs: wafred_agent::probe::DEFAULT_INTERVAL_SECS,
         probe_disk_path: "/".to_string(),
         metrics_ship_interval_secs: opts.metrics_ship_interval_secs,
         auto_upgrade: opts.auto_upgrade,
@@ -206,10 +207,10 @@ fn agent_config_from_all_in_one(opts: &AllInOneOpts) -> AgentConfig {
                 (format!("https://127.0.0.1:{port}"), Some(cert.clone()))
             },
             _ => match opts.common.grpc_tls_mode {
-                pingwaf_server::config::GrpcTlsMode::Off => {
+                wafred_server::config::GrpcTlsMode::Off => {
                     (format!("http://127.0.0.1:{port}"), None)
                 },
-                pingwaf_server::config::GrpcTlsMode::Tls => {
+                wafred_server::config::GrpcTlsMode::Tls => {
                     (format!("https://127.0.0.1:{port}"), None)
                 },
             },
@@ -232,7 +233,7 @@ fn agent_config_from_all_in_one(opts: &AllInOneOpts) -> AgentConfig {
         reconnect_initial_delay_ms: 1000,
         reconnect_max_delay_ms: 60000,
         fail_open: opts.fail_open,
-        probe_interval_secs: pingwaf_agent::probe::DEFAULT_INTERVAL_SECS,
+        probe_interval_secs: wafred_agent::probe::DEFAULT_INTERVAL_SECS,
         probe_disk_path: "/".to_string(),
         metrics_ship_interval_secs: opts.metrics_ship_interval_secs,
         // Never: the embedded agent shares the control plane's process, so an
@@ -346,7 +347,9 @@ fn is_maintenance_command(command: &WafredCommand) -> bool {
         WafredCommand::User { .. }
         | WafredCommand::Mode { .. }
         | WafredCommand::Security { .. }
-        | WafredCommand::Config { .. } => true,
+        | WafredCommand::Config { .. }
+        | WafredCommand::Version { .. }
+        | WafredCommand::Upgrade(_) => true,
     }
 }
 
@@ -372,7 +375,9 @@ pub fn build_run_mode(cli: WafredCli) -> RunMode {
         WafredCommand::User { .. }
         | WafredCommand::Mode { .. }
         | WafredCommand::Security { .. }
-        | WafredCommand::Config { .. } => {
+        | WafredCommand::Config { .. }
+        | WafredCommand::Version { .. }
+        | WafredCommand::Upgrade(_) => {
             unreachable!("maintenance commands do not build a run mode")
         },
     }
@@ -511,7 +516,7 @@ fn site_posture_plugins(
 /// serve the file" and register nothing.
 fn site_ai_file_plugins(
     site_id: &str,
-    ai: Option<&pingwaf_agent::cache::AiCrawlConfig>,
+    ai: Option<&wafred_agent::cache::AiCrawlConfig>,
     plugins: &mut HashMap<String, PluginConf>,
 ) -> Vec<String> {
     let Some(ai) = ai else {
@@ -910,11 +915,76 @@ fn waf_body_stage_timeout_secs(site_read_timeout: Option<Duration>) -> i64 {
         .clamp(1, WAF_BODY_STAGE_MAX_SECS) as i64
 }
 
+#[cfg(feature = "imageoptim")]
+fn site_image_optim_plugin(
+    site_id: &str,
+    policy: Option<&wafred_agent::cache::ImageOptimization>,
+    plugins: &mut HashMap<String, PluginConf>,
+) -> Option<String> {
+    let policy = policy.filter(|policy| policy.enabled)?;
+    if policy.formats.is_empty() {
+        warn!(target: LOG_TARGET,
+            site = %site_id,
+            "image optimization is enabled without an output format; responses are left untouched"
+        );
+        return None;
+    }
+    let name = format!("{site_id}_image_optim");
+    let mut conf = PluginConf::new();
+    conf.insert(
+        "category".to_string(),
+        toml::Value::String("image_optim".to_string()),
+    );
+    // The plugin only converts to a format the request's Accept header lists;
+    // the order here is the preference order it walks.
+    conf.insert(
+        "output_types".to_string(),
+        toml::Value::String(policy.formats.join(",")),
+    );
+    conf.insert(
+        "png_quality".to_string(),
+        toml::Value::Integer(policy.png_quality as i64),
+    );
+    conf.insert(
+        "jpeg_quality".to_string(),
+        toml::Value::Integer(policy.jpeg_quality as i64),
+    );
+    conf.insert(
+        "avif_quality".to_string(),
+        toml::Value::Integer(policy.avif_quality as i64),
+    );
+    conf.insert(
+        "webp_quality".to_string(),
+        toml::Value::Integer(policy.webp_quality as i64),
+    );
+    conf.insert(
+        "avif_speed".to_string(),
+        toml::Value::Integer(policy.avif_speed as i64),
+    );
+    plugins.insert(name.clone(), conf);
+    Some(name)
+}
+
+#[cfg(not(feature = "imageoptim"))]
+fn site_image_optim_plugin(
+    site_id: &str,
+    policy: Option<&wafred_agent::cache::ImageOptimization>,
+    _plugins: &mut HashMap<String, PluginConf>,
+) -> Option<String> {
+    if policy.is_some_and(|policy| policy.enabled) {
+        warn!(target: LOG_TARGET,
+            site = %site_id,
+            "image optimization is enabled for this site, but this binary was built without the `imageoptim` feature; responses are left untouched"
+        );
+    }
+    None
+}
+
 /// Whether a site carries any cache policy at all: an enabled explicit rule,
 /// or an enabled extension-based category. The category alone must enable the
 /// plugin — it compiles into rules of its own, and the old check ignored it, so
 /// a site configured only through the classification presets never cached.
-fn site_has_cache_policy(site: &pingwaf_agent::cache::SiteRules) -> bool {
+fn site_has_cache_policy(site: &wafred_agent::cache::SiteRules) -> bool {
     if site.cache_rules.iter().any(|rule| rule.enabled) {
         return true;
     }
@@ -1126,6 +1196,78 @@ fn cached_rules_to_pingap_config(
 
 /// Converts the cache as it is, including a cache with nothing to serve: the
 /// listeners stay, with no location, upstream or certificate behind them.
+/// The site's explicit outbound forwarding mode.
+///
+/// `None` means the bundle predates the field: keep the legacy behaviour,
+/// where `WAFRED_ENABLE_REVERSE_PROXY_HEADERS` decides. The agent cache
+/// already resolved the proto enum.
+fn site_forwarded_headers(
+    site: &wafred_agent::cache::SiteRules,
+) -> Option<ForwardedHeadersMode> {
+    site.forwarded_headers
+}
+
+/// The downstream PQ policy for the shared TLS listener.
+///
+/// One listener serves every site, so the per-site preferences are combined:
+/// any `require` wins, all `off` stays off, and a mixed (or absent) set uses
+/// `prefer` so PQ-capable clients still get the hybrid group.
+fn effective_downstream_pq_mode(cached: &CachedRules) -> String {
+    effective_pq_mode(cached.sites.values().filter_map(|site| {
+        site.ssl_config
+            .as_ref()
+            .filter(|ssl| ssl.enabled)
+            .map(|ssl| ssl.pq_mode.as_str())
+    }))
+}
+
+/// Combines the per-site policies of the HTTPS sites into the listener's mode.
+///
+/// Any `require` wins (a PQ-only client restriction applies to the whole
+/// listener), all `off` stays off, and a mixed/empty set uses `prefer`.
+fn effective_pq_mode<'a>(modes: impl Iterator<Item = &'a str>) -> String {
+    let mut any_require = false;
+    let mut any_prefer = false;
+    let mut any_https = false;
+    for mode in modes {
+        any_https = true;
+        match mode {
+            "require" => any_require = true,
+            "off" => {},
+            // Empty predates the field; the default is prefer.
+            _ => any_prefer = true,
+        }
+    }
+    if any_require {
+        "require".to_string()
+    } else if any_prefer || !any_https {
+        "prefer".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+/// The TLS 1.3 group order an origin pool should advertise.
+///
+/// `inherit` (and any older value) keeps the backend default, which is
+/// PQ-first on a capable build; the explicit modes pin the order.
+fn pq_curves(mode: &str, global: &str) -> Option<String> {
+    // `inherit` (and an empty value from an older control plane) follows the
+    // deployment-wide upstream policy; an unknown global keeps the backend
+    // default.
+    let mode = if mode.is_empty() || mode == "inherit" {
+        global
+    } else {
+        mode
+    };
+    match mode {
+        "prefer" => Some("X25519MLKEM768:X25519:P-256".to_string()),
+        "require" => Some("X25519MLKEM768".to_string()),
+        "off" => Some("X25519:P-256".to_string()),
+        _ => None,
+    }
+}
+
 fn convert_cached_rules(
     cached: &CachedRules,
     cache_dir: &Path,
@@ -1179,6 +1321,15 @@ fn convert_cached_rules(
     // plane exposes no site-level downstream timeout yet (the generated
     // listeners use pingap defaults). Exposing one later only has to feed
     // waf_body_stage_timeout_secs below.
+    // The plugin-level base engine answers for a site whose per-site WAF
+    // config is absent; the documented fallback for that case is monitor, and
+    // leaving the mode unset made `parse_mode("")` fail closed (block). The
+    // control plane's aggregate rule-mode derivation can still pick block for
+    // a site with block rules, and an explicit block still blocks.
+    waf_conf.insert(
+        "mode".to_string(),
+        toml::Value::String("monitor".to_string()),
+    );
     waf_conf.insert(
         "body_stage_timeout_secs".to_string(),
         toml::Value::Integer(waf_body_stage_timeout_secs(None)),
@@ -1362,6 +1513,7 @@ fn convert_cached_rules(
                 // never said", and the global switch could no longer reach a
                 // pool that was created before it existed.
                 verify_cert: up.verify_cert,
+                curves: pq_curves(&up.pq_mode, &cached.upstream_pq_mode),
                 // The pool's address family, in the only spelling
                 // `UpstreamConf` has: `ipv4` pins IPv4, while `auto` and
                 // `ipv6` leave it unset. `auto` then prefers IPv4 in the data
@@ -1469,6 +1621,17 @@ fn convert_cached_rules(
         if let Some(cache_plugin) = &cache_plugin {
             site_plugins.push(cache_plugin.clone());
         }
+        // Image optimization runs after the cache. The plugin works at the
+        // upstream stage, so what the cache stores is the variant the client
+        // received; the plugin extends the cache key with the accepted image
+        // formats in `handle_request`, so each variant has its own entry.
+        site_plugins.extend(site_image_optim_plugin(
+            site_id,
+            site.cache_settings
+                .as_ref()
+                .and_then(|settings| settings.image_optimization.as_ref()),
+            &mut plugins,
+        ));
         site_plugins.extend(site_posture_plugins(
             site_id,
             site.ssl_config.as_ref(),
@@ -1482,6 +1645,16 @@ fn convert_cached_rules(
             &mut plugins,
         ));
 
+        // Downstream compression negotiates the content encoding after
+        // cache lookup, including for responses served from the cache.
+        if site
+            .cache_settings
+            .as_ref()
+            .is_some_and(|settings| settings.response_compression_enabled)
+        {
+            site_plugins.push("pingap:compression".to_string());
+        }
+
         if let Some(key) = fallback_key {
             let loc_name = format!("{site_id}_loc");
             locations.insert(
@@ -1494,6 +1667,7 @@ fn convert_cached_rules(
                     enable_reverse_proxy_headers: Some(
                         enable_reverse_proxy_headers,
                     ),
+                    forwarded_headers: site_forwarded_headers(site),
                     // The fallback must sort behind every route: with the
                     // auto weight (128) any route whose priority was 127 or
                     // less ranked below this catch-all `/` location and
@@ -1571,6 +1745,7 @@ fn convert_cached_rules(
                     enable_reverse_proxy_headers: Some(
                         enable_reverse_proxy_headers,
                     ),
+                    forwarded_headers: site_forwarded_headers(site),
                     weight: route
                         .priority
                         .map(|p| p.clamp(1, u16::MAX as i32) as u16),
@@ -1625,9 +1800,22 @@ fn convert_cached_rules(
                 );
                 d.join(",")
             };
-            let cert = site_certificate_conf(ssl, domains);
+            let cert = site_certificate_conf(ssl, domains.clone());
             if let Some(cert) = cert {
                 certificates.insert(format!("{site_id}_cert"), cert);
+            } else {
+                // The listener is up for this site but nothing can be
+                // presented for its SNI, so every handshake for these names
+                // fails (Cloudflare 525 / ERR_SSL_VERSION_OR_CIPHER_MISMATCH).
+                // The control plane is supposed to keep a generated leaf as
+                // the fallback (issue #132), so reaching this point means the
+                // bundle arrived without material: say so instead of letting
+                // the operator discover it from the CDN.
+                warn!(target: LOG_TARGET,
+                    site = %site.domain,
+                    domains = %domains,
+                    "site has HTTPS enabled but no certificate material; handshakes for it will fail"
+                );
             }
         }
 
@@ -1960,6 +2148,13 @@ fn convert_cached_rules(
         "WAFRED_ANALYSIS_HTTPS_ADDR",
         443,
     );
+    let server_header = match &cached.server_header {
+        Some(ServerHeaderPolicy::Custom(value)) => {
+            Some(ServerHeader::Value(value.clone()))
+        },
+        Some(ServerHeaderPolicy::Hidden) => Some(ServerHeader::Disabled(false)),
+        None => None,
+    };
     let mut servers: HashMap<String, PingapServerConf> = HashMap::new();
     for (port, names) in http_locations {
         let addr = if port == 80 {
@@ -1975,6 +2170,7 @@ fn convert_cached_rules(
         servers.insert(
             name,
             PingapServerConf {
+                server_header: server_header.clone(),
                 ipv6_only: all_addrs_ipv6(&addr).then_some(false),
                 addr,
                 locations: Some(names),
@@ -1997,6 +2193,7 @@ fn convert_cached_rules(
         servers.insert(
             name,
             PingapServerConf {
+                server_header: server_header.clone(),
                 ipv6_only: all_addrs_ipv6(&addr).then_some(false),
                 addr,
                 locations: Some(names),
@@ -2007,6 +2204,7 @@ fn convert_cached_rules(
                     .then_some(listener_http2),
                 http1_enabled: (listener_http1 || listener_http2)
                     .then_some(listener_http1 || !listener_http2),
+                pq_mode: Some(effective_downstream_pq_mode(cached)),
                 ..Default::default()
             },
         );
@@ -2018,6 +2216,17 @@ fn convert_cached_rules(
         if location.client_max_body_size.is_none() {
             location.client_max_body_size = "16MB".parse().ok();
         }
+    }
+
+    // The listener needs one default certificate for clients that send no
+    // SNI (or an unmatched one). Pick it deterministically — the smallest
+    // domain — because `cached.sites` is a HashMap and iterating it would
+    // otherwise flip the default between restarts.
+    if let Some((_, cert)) = certificates
+        .iter_mut()
+        .min_by(|a, b| a.1.domains.cmp(&b.1.domains))
+    {
+        cert.is_default = Some(true);
     }
 
     PingapConfig {
@@ -2051,6 +2260,21 @@ fn build_pingap_config(rule_cache: &RuleCache) -> Option<PingapConfig> {
 /// the locations and certificates of a deleted site stay loaded.
 fn build_reload_config(rule_cache: &RuleCache) -> PingapConfig {
     convert_cached_rules(&rule_cache.all_sites(), rule_cache.cache_dir())
+}
+
+/// The Server header policy as the proxy's runtime provider expects it.
+///
+/// Always authoritative: `default` is spelled out as the identity stamp rather
+/// than "no opinion", because the listener's static value is the one captured
+/// at startup and would otherwise win after switching back to `default`.
+fn server_header_policy_for_provider(
+    policy: Option<ServerHeaderPolicy>,
+) -> Option<String> {
+    match policy {
+        Some(ServerHeaderPolicy::Custom(value)) => Some(value),
+        Some(ServerHeaderPolicy::Hidden) => None,
+        None => Some(pingap_proxy::DEFAULT_SERVER_HEADER.to_string()),
+    }
 }
 
 fn site_certificate_conf(
@@ -2168,6 +2392,13 @@ fn acme_dns_service_url(
             },
             None => base.to_string(),
         });
+    }
+    if provider == "he" {
+        let mut url = url::Url::parse(pingap_config::HE_SERVICE_URL).ok()?;
+        url.query_pairs_mut()
+            .append_pair("username", config.get("username")?)
+            .append_pair("password", config.get("password")?);
+        return Some(url.to_string());
     }
     let base = match config.get("endpoint").filter(|v| !v.is_empty()) {
         Some(v) if v.contains("://") => v.clone(),
@@ -2301,6 +2532,17 @@ fn merge_config_state(new_toml: &str, prev_toml: &str) -> String {
 pub async fn start_data_plane(
     rule_cache: Arc<RuleCache>,
 ) -> anyhow::Result<()> {
+    // The deployment-wide Server header is a listener-level setting, but the
+    // control plane can change it at any time. The proxy consults this
+    // provider per response, so a bundle update applies on the next request
+    // instead of waiting for a data-plane restart.
+    let header_cache = Arc::clone(&rule_cache);
+    pingap_proxy::set_server_header_provider(std::sync::Arc::new(move || {
+        Some(server_header_policy_for_provider(
+            header_cache.server_header(),
+        ))
+    }));
+
     // Wait for the agent to receive initial config from the control plane
     for i in 0..30 {
         let cached = rule_cache.all_sites();
@@ -2421,7 +2663,7 @@ pub async fn start_data_plane(
     // back to its site.
     {
         let provider = cert_provider.clone();
-        pingwaf_agent::cert_status::set_snapshot(Some(Arc::new(move || {
+        wafred_agent::cert_status::set_snapshot(Some(Arc::new(move || {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs() as i64)
@@ -2452,7 +2694,7 @@ pub async fn start_data_plane(
                 // One certificate is listed under every domain it serves; the
                 // entries agree, so the first one wins.
                 statuses.entry(site_id.to_string()).or_insert(
-                    pingwaf_agent::cert_status::CertStatus {
+                    wafred_agent::cert_status::CertStatus {
                         status,
                         expires_at: info.not_after,
                     },
@@ -2565,7 +2807,7 @@ pub async fn start_data_plane(
                 .as_deref(),
         ) {
             ps.site_proxy_trust = Some(|host| {
-                let Some(site) = pingwaf_agent::WafredAgent::instance()
+                let Some(site) = wafred_agent::WafredAgent::instance()
                     .and_then(|agent| agent.get_rules_for_domain(host))
                 else {
                     return pingap_core::ProxyTrust::default();
@@ -2930,7 +3172,7 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
                 grpc_addr = %config.grpc_addr,
                 "starting WAFred in Server mode (control plane only)"
             );
-            pingwaf_server::start_server(*config).await
+            wafred_server::start_server(*config).await
         },
         RunMode::Agent(config) => {
             info!(
@@ -2938,9 +3180,9 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
                 cache_dir = %config.cache_dir,
                 "starting WAFred in Agent mode (data plane only)"
             );
-            let agent = pingwaf_agent::start_agent(*config).await?;
+            let agent = wafred_agent::start_agent(*config).await?;
             install_agent_restart_handler(&agent).await;
-            let upgrade = pingwaf_agent::upgrade::spawn(Arc::clone(&agent));
+            let upgrade = wafred_agent::upgrade::spawn(Arc::clone(&agent));
             info!("WAFred agent is running, starting data plane proxy");
 
             // Start the data plane proxy in the background
@@ -2987,7 +3229,7 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
             // Pin the gRPC listener certificate: all-in-one serves TLS by
             // default, so the embedded agent needs the console certificate
             // (or the explicitly configured one) as its trust anchor.
-            match pingwaf_server::embedded_agent_ca_pem(&server_config).await {
+            match wafred_server::embedded_agent_ca_pem(&server_config).await {
                 Ok(Some(pem)) => {
                     agent_config.server_ca_pem = Some(pem);
                 },
@@ -3012,7 +3254,7 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
 
             // Start the agent in the background first.
             // It will retry connecting to the server until it comes up.
-            let agent = match pingwaf_agent::start_agent(*agent_config).await {
+            let agent = match wafred_agent::start_agent(*agent_config).await {
                 Ok(agent) => {
                     install_agent_restart_handler(&agent).await;
                     Some(agent)
@@ -3025,6 +3267,10 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
 
             // Start the data plane proxy if the agent is running
             let proxy_handle = if let Some(ref agent) = agent {
+                // The TLS posture probes live here as well as in `run_agent`:
+                // all-in-one starts the embedded agent directly, so a probe
+                // spawned only in `run_agent` never runs in the demo mode.
+                spawn_tls_probe();
                 let rule_cache = Arc::clone(&agent.rule_cache);
                 Some(tokio::spawn(async move {
                     if let Err(e) = start_data_plane(rule_cache).await {
@@ -3036,7 +3282,7 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
             };
 
             // Run the server (blocks until shutdown signal)
-            let server = pingwaf_server::start_server(*server_config);
+            let server = wafred_server::start_server(*server_config);
             let result = tokio::select! {
                 result = server => result,
                 _ = AGENT_RESTART_NOTIFY.notified() => {
@@ -3075,10 +3321,310 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
     if let Some(addr) = config.tunnel_addr.clone() {
         let _ = start_tunnel_listener(&addr, &config.cache_dir).await;
     }
-    let agent = pingwaf_agent::start_agent(config).await?;
+    let agent = wafred_agent::start_agent(config).await?;
     // Opt-in self-upgrade: follows the control plane's build, then re-execs
-    // this process (see `pingwaf_agent::upgrade`).
-    let upgrade = pingwaf_agent::upgrade::spawn(Arc::clone(&agent));
+    // this process (see `wafred_agent::upgrade`).
+    let upgrade = wafred_agent::upgrade::spawn(Arc::clone(&agent));
+    info!(target: LOG_TARGET, "WAFred agent is running, starting data plane proxy");
+
+    // Start the data plane proxy in the background
+    let rule_cache = Arc::clone(&agent.rule_cache);
+    let proxy_handle = tokio::spawn(async move {
+        if let Err(e) = start_data_plane(rule_cache).await {
+            error!(target: LOG_TARGET, error = %e, "data plane proxy exited with error");
+        }
+    });
+
+    // Wait for shutdown signal
+    shutdown_signal().await;
+    upgrade.abort();
+    agent.shutdown().await;
+    proxy_handle.abort();
+    Ok(())
+}
+
+/// Connect to the database, run migrations, and create a bootstrap API key
+/// for the embedded agent in all-in-one mode.
+#[cfg(not(feature = "edge"))]
+fn spawn_tls_probe() {
+    tokio::spawn(async {
+        // Let the first configuration sync land before probing.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        loop {
+            probe_origins().await;
+            probe_downstream().await;
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
+}
+
+async fn probe_origins() {
+    let Some(agent) = wafred_agent::WafredAgent::instance() else {
+        return;
+    };
+    let cached = agent.rule_cache.all_sites();
+    let global = cached.upstream_pq_mode.clone();
+    for site in cached.sites.values() {
+        for pool in &site.upstreams {
+            let pool = pool.clone();
+            let global = global.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                probe_origin(&pool, &global)
+            })
+            .await;
+        }
+    }
+}
+
+/// One probe: connect to the pool's first origin with a PQ-preferring rustls
+/// client and record the negotiated group. Verification is off on purpose:
+/// the probe asks "what group does the origin negotiate", and a self-signed
+/// origin must still answer it. Using the rustls client here keeps the probe
+/// independent of how the server binary linked OpenSSL (the release builds a
+/// static OpenSSL whose symbols `dlsym(RTLD_DEFAULT)` cannot see).
+fn probe_origin(
+    pool: &wafred_agent::cache::UpstreamConfig,
+    global: &str,
+) -> Option<()> {
+    use std::net::ToSocketAddrs;
+    use std::sync::Arc;
+
+    if pool.sni.is_empty()
+        || pool.peers.is_empty()
+        || !pool.tunnel_id.is_empty()
+    {
+        return None;
+    }
+    let address = &pool.peers[0].address;
+    let address = if address.contains(':') {
+        address.clone()
+    } else {
+        format!("{address}:443")
+    };
+    let sock_addr = address.to_socket_addrs().ok()?.next()?;
+    let mut tcp = std::net::TcpStream::connect_timeout(
+        &sock_addr,
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+
+    let provider = Arc::new(rustls_kx_provider(&pool.pq_mode, global)?);
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from(pool.sni.clone()).ok()?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).ok()?;
+    conn.complete_io(&mut tcp).ok()?;
+    let group = conn.negotiated_key_exchange_group()?;
+    let name = format!("{:?}", group.name());
+    let pq = name.contains("MLKEM");
+    pingap_core::record_upstream_posture(pingap_core::UpstreamTlsPosture {
+        pool_id: pool.pool_id.clone(),
+        kx_group: Some(name),
+        pq: Some(pq),
+    });
+    Some(())
+}
+
+/// The rustls provider with the group order the pool asked for.
+fn rustls_kx_provider(
+    mode: &str,
+    global: &str,
+) -> Option<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mode = if mode.is_empty() || mode == "inherit" {
+        global
+    } else {
+        mode
+    };
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = match mode {
+        "prefer" | "" => rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS.to_vec(),
+        "require" => vec![kx_group::X25519MLKEM768],
+        "off" => vec![kx_group::X25519, kx_group::SECP256R1],
+        _ => return None,
+    };
+    Some(provider)
+}
+
+/// Accepts any origin certificate: the probe only asks which group the
+/// origin negotiates, so a self-signed origin must still answer.
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+    {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+    {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Self-probe of the local HTTPS listener for the rustls backend.
+///
+/// pingora 0.9.1's rustls `TlsRef` does not expose the negotiated group, so
+/// the OpenSSL handshake callback has no rustls counterpart. Connecting to
+/// the listener with each site's SNI measures exactly what a client sees —
+/// the listener's configured group order and the negotiated result — without
+/// a pingora patch.
+async fn probe_downstream() {
+    let Some(agent) = wafred_agent::WafredAgent::instance() else {
+        return;
+    };
+    let cached = agent.rule_cache.all_sites();
+    let listen = public_listen_addr(
+        "WAFRED_LISTEN_HTTPS_ADDR",
+        "WAFRED_ANALYSIS_HTTPS_ADDR",
+        443,
+    );
+    let Some(addr) = loopback_probe_addr(&listen) else {
+        return;
+    };
+    for site in cached.sites.values() {
+        let Some(ssl) = site.ssl_config.as_ref() else {
+            continue;
+        };
+        if !ssl.enabled {
+            continue;
+        }
+        let site_id = site.site_id.to_string();
+        let domain = site.domain.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            probe_downstream_one(addr, &site_id, &domain)
+        })
+        .await;
+    }
+}
+
+/// A connectable address for a listen spec (`[::]:443`, `0.0.0.0:443`,
+/// `127.0.0.1:8443`, a comma-separated list).
+fn loopback_probe_addr(listen: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let first = listen.split(',').next()?.trim();
+    let (host, port) = first.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host.trim_matches(['[', ']']);
+    let host = match host {
+        "" | "0.0.0.0" | "::" => "127.0.0.1",
+        other => other,
+    };
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    address.to_socket_addrs().ok()?.next()
+}
+
+fn probe_downstream_one(
+    addr: std::net::SocketAddr,
+    site_id: &str,
+    domain: &str,
+) -> Option<()> {
+    use std::sync::Arc;
+
+    let mut tcp = std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    let provider = Arc::new(rustls_kx_provider("prefer", "")?);
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from(domain.to_string()).ok()?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).ok()?;
+    conn.complete_io(&mut tcp).ok()?;
+    let group = conn.negotiated_key_exchange_group()?;
+    let name = format!("{:?}", group.name());
+    let version = conn.protocol_version().map(|version| match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
+        other => format!("{other:?}"),
+    });
+    pingap_core::record_tls_posture(
+        &format!("{site_id}_loc"),
+        pingap_core::TlsPostureSample {
+            tls_version: version,
+            kx_group: Some(name.clone()),
+            pq: Some(name.contains("MLKEM")),
+        },
+    );
+    Some(())
+}
+
+pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
+    info!(target: LOG_TARGET,
+        server_url = %config.server_url,
+        cache_dir = %config.cache_dir,
+        "starting WAFred in Agent mode (data plane only)"
+    );
+    // The tunnel listener starts before the data plane: the registry it
+    // installs is what the configuration build asks for bridge addresses, and
+    // the heartbeat reports it from the first tick.
+    if let Some(addr) = config.tunnel_addr.clone() {
+        let _ = start_tunnel_listener(&addr, &config.cache_dir).await;
+    }
+    let agent = wafred_agent::start_agent(config).await?;
+    spawn_tls_probe();
+    // Opt-in self-upgrade: follows the control plane's build, then re-execs
+    // this process (see `wafred_agent::upgrade`).
+    let upgrade = wafred_agent::upgrade::spawn(Arc::clone(&agent));
     info!(target: LOG_TARGET, "WAFred agent is running, starting data plane proxy");
 
     // Start the data plane proxy in the background
@@ -3101,9 +3647,9 @@ pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
 /// for the embedded agent in all-in-one mode.
 #[cfg(not(feature = "edge"))]
 async fn bootstrap_agent_key(
-    config: &pingwaf_server::ServerConfig,
+    config: &wafred_server::ServerConfig,
 ) -> anyhow::Result<String> {
-    pingwaf_server::bootstrap_and_seed_api_key(config).await
+    wafred_server::bootstrap_and_seed_api_key(config).await
 }
 
 /// Wait for SIGINT or SIGTERM.
@@ -3268,7 +3814,7 @@ fn init_tracing() {
                 .with_target(true)
                 .with_filter(DropPingoraBodyWarning),
         )
-        .with(pingwaf_agent::cert_events::AcmeCaptureLayer)
+        .with(wafred_agent::cert_events::AcmeCaptureLayer)
         .init();
 }
 
@@ -3299,6 +3845,41 @@ fn log_directives(rust_log: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_mode_aggregation_prefers_require() {
+        assert_eq!(effective_pq_mode(std::iter::empty()), "prefer");
+        assert_eq!(effective_pq_mode(["off"].into_iter()), "off");
+        assert_eq!(effective_pq_mode(["off", "prefer"].into_iter()), "prefer");
+        assert_eq!(
+            effective_pq_mode(["off", "require"].into_iter()),
+            "require"
+        );
+        // Empty predates the field; it must not turn the listener off.
+        assert_eq!(effective_pq_mode(["", "off"].into_iter()), "prefer");
+    }
+
+    #[test]
+    fn pq_curves_map_the_pool_policy() {
+        assert_eq!(
+            pq_curves("prefer", "prefer").as_deref(),
+            Some("X25519MLKEM768:X25519:P-256")
+        );
+        assert_eq!(
+            pq_curves("require", "prefer").as_deref(),
+            Some("X25519MLKEM768")
+        );
+        assert_eq!(pq_curves("off", "prefer").as_deref(), Some("X25519:P-256"));
+        // `inherit` follows the deployment policy; an empty value from an
+        // older control plane does too.
+        assert_eq!(
+            pq_curves("inherit", "off").as_deref(),
+            Some("X25519:P-256")
+        );
+        assert_eq!(pq_curves("", "require").as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(pq_curves("inherit", ""), None);
+    }
+
     #[cfg(not(feature = "edge"))]
     use clap::Parser as _;
 
@@ -3320,10 +3901,10 @@ mod tests {
     fn expected_ipv6_only(addr: &str) -> Option<bool> {
         all_addrs_ipv6(addr).then_some(false)
     }
-    use pingwaf_agent::cache::{
+    use wafred_agent::cache::{
         CacheRule as AgentCacheRule, CachedRules, GlobalCacheSettings,
         OidcAccessRule, OidcHeaderClaim, ProxyTrustConfig, ResponseReplaceRule,
-        RouteConfig, SiteRules, UpstreamConfig, UpstreamPeer,
+        RouteConfig, SiteRules, SslConfig, UpstreamConfig, UpstreamPeer,
     };
 
     /// Parses an invocation the way [`crate::cli::parse_wafred_cli`] does,
@@ -3469,9 +4050,10 @@ mod tests {
             site_id: site_id.to_string().into(),
             domain: domain.to_string().into(),
             alternate_domains: vec![],
-            status: pingwaf_agent::cache::SiteStatus::Active,
+            status: wafred_agent::cache::SiteStatus::Active,
             downstream_timeout_secs: 60,
             waf_config: None,
+            ip_groups: Vec::new(),
             rate_limit_rules: vec![],
             ip_access_rules: vec![],
             geo_config: None,
@@ -3485,6 +4067,7 @@ mod tests {
             bot_protection: None,
             basic_auth: None,
             observation_mode: false,
+            forwarded_headers: None,
             proxy_trust: ProxyTrustConfig::default(),
             cache_settings: None,
             response_replace: None,
@@ -3510,6 +4093,7 @@ mod tests {
             verify_cert: None,
             address_family: "auto".to_string(),
             tunnel_id: String::new(),
+            pq_mode: String::new(),
             is_default: false,
         }
     }
@@ -3636,7 +4220,7 @@ mod tests {
         let mut cached = one_site_cache(site);
         let base = tunnel_policy_fingerprint(&cached);
 
-        let tunnel = |key: &str| pingwaf_agent::cache::TunnelConfig {
+        let tunnel = |key: &str| wafred_agent::cache::TunnelConfig {
             tunnel_id: "tunnel-1".to_string(),
             name: "branch".to_string(),
             session_public_key: key.to_string(),
@@ -4781,7 +5365,7 @@ mod tests {
     fn reload_of_an_empty_cache_unloads_every_site() {
         let config = convert_cached_rules(
             &CachedRules::default(),
-            Path::new("/tmp/pingwaf-test-cache"),
+            Path::new("/tmp/wafred-test-cache"),
         );
         assert!(config.upstreams.is_empty());
         assert!(config.locations.is_empty());
@@ -4832,7 +5416,7 @@ mod tests {
         let manager = pingap_config::new_memory_config_manager("", None);
         let mut config = convert_cached_rules(
             &CachedRules::default(),
-            Path::new("/tmp/pingwaf-test-cache"),
+            Path::new("/tmp/wafred-test-cache"),
         );
         assert!(apply_reload(&manager, config.clone()).await.is_empty());
 
@@ -4879,6 +5463,92 @@ mod tests {
         assert_eq!(reload_retry_delay(u32::MAX), RELOAD_RETRY_MAX);
     }
 
+    fn self_signed(domain: &str) -> (String, String) {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let params = rcgen::CertificateParams::new(vec![domain.to_string()])
+            .expect("params");
+        let cert = params.self_signed(&key).expect("cert");
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn site_ssl(domain: &str) -> SslConfig {
+        let (cert_pem, key_pem) = self_signed(domain);
+        SslConfig {
+            cert_pem,
+            key_pem,
+            acme_enabled: false,
+            acme_email: String::new(),
+            acme_challenge_type: String::new(),
+            acme_dns_provider: String::new(),
+            acme_dns_config: Default::default(),
+            min_tls_version: "1.2".to_string(),
+            hsts_enabled: false,
+            hsts_max_age: 0,
+            always_use_https: false,
+            enabled: true,
+            max_tls_version: String::new(),
+            self_signed: false,
+            mtls_enabled: false,
+            mtls_client_ca: String::new(),
+            certificate_id: String::new(),
+            mtls_revoked_fingerprints: Vec::new(),
+            mtls_organization: String::new(),
+            mtls_require_client_cert: None,
+            pq_mode: "prefer".to_string(),
+            http1_enabled: None,
+            http2_enabled: None,
+        }
+    }
+
+    fn default_certificate_domains(config: &PingapConfig) -> Vec<String> {
+        config
+            .certificates
+            .values()
+            .filter(|cert| cert.is_default == Some(true))
+            .filter_map(|cert| cert.domains.clone())
+            .collect()
+    }
+
+    /// A client that sends no SNI (health checks, old scanners) gets the
+    /// listener default instead of a refused handshake. The provider registers
+    /// exactly one certificate as the default, keyed `*`.
+    #[test]
+    fn first_certificate_is_the_default_for_no_sni_clients() {
+        let mut site = site_rules("site1", "a.example.com");
+        site.ssl_config = Some(site_ssl("a.example.com"));
+        let config = cached_rules_to_pingap_config(
+            &one_site_cache(site),
+            Path::new("/tmp/wafred-test-cache"),
+        )
+        .expect("config should build");
+        let defaults = default_certificate_domains(&config);
+        assert_eq!(defaults.len(), 1);
+        assert!(defaults[0].contains("a.example.com"));
+    }
+
+    /// The default must not depend on HashMap iteration order: the smallest
+    /// domain wins, so the certificate a no-SNI client sees is stable across
+    /// restarts and config syncs.
+    #[test]
+    fn the_smallest_domain_is_the_default_certificate() {
+        let mut site_a = site_rules("site-a", "a.example.com");
+        site_a.ssl_config = Some(site_ssl("a.example.com"));
+        let mut site_b = site_rules("site-b", "b.example.com");
+        site_b.ssl_config = Some(site_ssl("b.example.com"));
+        let mut cached = one_site_cache(site_b);
+        cached
+            .sites
+            .insert(site_a.site_id.clone(), Arc::new(site_a));
+        let config = cached_rules_to_pingap_config(
+            &cached,
+            Path::new("/tmp/wafred-test-cache"),
+        )
+        .expect("config should build");
+        let defaults = default_certificate_domains(&config);
+        assert_eq!(defaults.len(), 1);
+        assert!(defaults[0].contains("a.example.com"));
+    }
+
     #[test]
     fn waf_plugin_is_injected_and_referenced_by_every_location() {
         let mut site = site_rules("site1", "a.example.com");
@@ -4898,6 +5568,9 @@ mod tests {
             .and_then(|c| c.get("category"))
             .and_then(|v| v.as_str());
         assert_eq!(category, Some("waf"));
+        // A site without a posture row must land on the documented monitor
+        // default, not the plugin's fail-closed parse of an empty mode.
+        assert_eq!(waf.get("mode").and_then(|v| v.as_str()), Some("monitor"));
 
         assert!(config.locations.contains_key("site1_loc"));
         assert!(config.locations.contains_key("site1_route_r1"));
@@ -5009,8 +5682,8 @@ mod tests {
         );
     }
 
-    fn cache_rule(enabled: bool) -> pingwaf_agent::cache::CacheRule {
-        pingwaf_agent::cache::CacheRule {
+    fn cache_rule(enabled: bool) -> wafred_agent::cache::CacheRule {
+        wafred_agent::cache::CacheRule {
             id: "cr1".to_string(),
             name: "static assets".to_string(),
             match_expression: r#"path starts_with "/assets/""#.to_string(),
@@ -5022,6 +5695,71 @@ mod tests {
             respect_origin_headers: true,
             stale_while_revalidate_seconds: 0,
             enabled,
+        }
+    }
+
+    /// The global Server header policy reaches both generated listeners, and
+    /// the three modes map onto the config's tri-state.
+    /// The runtime provider must spell `default` out as the identity stamp:
+    /// returning "no opinion" would let the value captured at startup win
+    /// after switching back from custom.
+    #[test]
+    fn server_header_provider_policy_is_authoritative() {
+        assert_eq!(
+            Some(pingap_proxy::DEFAULT_SERVER_HEADER.to_string()),
+            server_header_policy_for_provider(None)
+        );
+        assert_eq!(
+            Some("edge-1".to_string()),
+            server_header_policy_for_provider(Some(
+                ServerHeaderPolicy::Custom("edge-1".to_string())
+            ))
+        );
+        assert_eq!(
+            None,
+            server_header_policy_for_provider(Some(ServerHeaderPolicy::Hidden))
+        );
+    }
+
+    #[test]
+    fn server_header_policy_reaches_both_listeners() {
+        let build = |policy: Option<ServerHeaderPolicy>| {
+            let mut site = site_rules("site1", "a.example.com");
+            let mut default_pool = pool("pool1", vec![peer("10.0.0.1:8080")]);
+            default_pool.is_default = true;
+            site.upstreams = vec![default_pool];
+            let mut cached = one_site_cache(site);
+            cached.server_header = policy;
+            cached_rules_to_pingap_config(&cached, Path::new("/tmp/cache"))
+                .expect("config should build")
+        };
+
+        let config =
+            build(Some(ServerHeaderPolicy::Custom("edge-1".to_string())));
+        for name in ["wafred", "wafred_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(
+                Some(ServerHeader::Value("edge-1".to_string())),
+                server.server_header,
+                "listener {name}"
+            );
+        }
+
+        let config = build(Some(ServerHeaderPolicy::Hidden));
+        for name in ["wafred", "wafred_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(
+                Some(ServerHeader::Disabled(false)),
+                server.server_header,
+                "listener {name}"
+            );
+        }
+
+        // Unset keeps the WAFred `Server` header stamp.
+        let config = build(None);
+        for name in ["wafred", "wafred_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(None, server.server_header, "listener {name}");
         }
     }
 
@@ -5064,6 +5802,149 @@ mod tests {
                     .as_slice()
                 ),
                 "location {name} must reference the cache plugin"
+            );
+        }
+    }
+
+    #[test]
+    fn response_compression_follows_the_site_setting_on_all_routes() {
+        let mut site = site_rules("site1", "a.example.com");
+        let mut default_pool = pool("pool1", vec![peer("10.0.0.1:8080")]);
+        default_pool.is_default = true;
+        site.upstreams = vec![default_pool];
+        site.routes = vec![route("assets", "prefix", "/assets", "pool1")];
+
+        for enabled in [false, true, false] {
+            if enabled || site.cache_settings.is_some() {
+                site.cache_settings =
+                    Some(wafred_agent::cache::SiteCacheSettings {
+                        response_compression_enabled: enabled,
+                        ..Default::default()
+                    });
+            }
+            let config = cached_rules_to_pingap_config(
+                &one_site_cache(site.clone()),
+                Path::new("/var/lib/wafred/cache"),
+            )
+            .expect("config should build");
+            assert_eq!(config.locations.len(), 2);
+            for (name, location) in &config.locations {
+                let plugins = location.plugins.as_ref().expect("site plugins");
+                assert_eq!(
+                    plugins.iter().any(|plugin| plugin == "pingap:compression"),
+                    enabled,
+                    "location {name} must follow the site's compression setting"
+                );
+                assert!(
+                    !plugins.iter().any(|plugin| plugin == CACHE_PLUGIN_NAME)
+                );
+            }
+        }
+    }
+
+    /// The image optimizer is a per-site plugin: present only when the site
+    /// enabled it, registered under a site-scoped name, and wired into the
+    /// site's own locations behind the cache.
+    #[cfg(feature = "imageoptim")]
+    #[test]
+    fn image_optimization_plugin_follows_the_site_policy() {
+        let mut site = site_rules("site1", "a.example.com");
+        let mut default_pool = pool("pool1", vec![peer("10.0.0.1:8080")]);
+        default_pool.is_default = true;
+        site.upstreams = vec![default_pool];
+        site.cache_rules = vec![cache_rule(true)];
+
+        // Unconfigured: no plugin, and no location references one.
+        let plain = cached_rules_to_pingap_config(
+            &one_site_cache(site.clone()),
+            Path::new("/var/lib/wafred/cache"),
+        )
+        .expect("config should build");
+        assert!(!plain.plugins.contains_key("site1_image_optim"));
+
+        // Disabled policy: still nothing.
+        let mut disabled = site.clone();
+        disabled.cache_settings =
+            Some(wafred_agent::cache::SiteCacheSettings {
+                image_optimization: Some(
+                    wafred_agent::cache::ImageOptimization {
+                        enabled: false,
+                        formats: vec!["webp".to_string()],
+                        png_quality: 90,
+                        jpeg_quality: 80,
+                        avif_quality: 75,
+                        webp_quality: 80,
+                        avif_speed: 3,
+                    },
+                ),
+                ..Default::default()
+            });
+        let off = cached_rules_to_pingap_config(
+            &one_site_cache(disabled),
+            Path::new("/var/lib/wafred/cache"),
+        )
+        .expect("config should build");
+        assert!(!off.plugins.contains_key("site1_image_optim"));
+
+        // Enabled: the plugin carries the site's formats and qualities, and
+        // every site location references it after the cache.
+        let mut enabled = site;
+        enabled.cache_settings = Some(wafred_agent::cache::SiteCacheSettings {
+            image_optimization: Some(wafred_agent::cache::ImageOptimization {
+                enabled: true,
+                formats: vec!["avif".to_string(), "webp".to_string()],
+                png_quality: 91,
+                jpeg_quality: 82,
+                avif_quality: 73,
+                webp_quality: 82,
+                avif_speed: 5,
+            }),
+            ..Default::default()
+        });
+        let config = cached_rules_to_pingap_config(
+            &one_site_cache(enabled),
+            Path::new("/var/lib/wafred/cache"),
+        )
+        .expect("config should build");
+        let conf = config
+            .plugins
+            .get("site1_image_optim")
+            .expect("image optimization plugin must be present");
+        assert_eq!(
+            conf.get("category").and_then(|value| value.as_str()),
+            Some("image_optim")
+        );
+        assert_eq!(
+            conf.get("output_types").and_then(|value| value.as_str()),
+            Some("avif,webp")
+        );
+        assert_eq!(
+            conf.get("png_quality").and_then(|value| value.as_integer()),
+            Some(91)
+        );
+        assert_eq!(
+            conf.get("avif_speed").and_then(|value| value.as_integer()),
+            Some(5)
+        );
+        assert_eq!(
+            conf.get("webp_quality")
+                .and_then(|value| value.as_integer()),
+            Some(82)
+        );
+        for (name, loc) in &config.locations {
+            let plugins = loc.plugins.clone().unwrap_or_default();
+            assert!(
+                plugins.contains(&"site1_image_optim".to_string()),
+                "location {name} must reference the image optimizer"
+            );
+            let cache =
+                plugins.iter().position(|plugin| plugin == "wafred:cache");
+            let optim = plugins
+                .iter()
+                .position(|plugin| plugin == "site1_image_optim");
+            assert!(
+                cache < optim,
+                "the optimizer must run after the cache on {name}"
             );
         }
     }
@@ -5192,10 +6073,10 @@ mod tests {
             .iter()
             .map(|domain| domain.to_string())
             .collect();
-        let issued = pingwaf_server::site_cert::issue(
+        let issued = wafred_server::site_cert::issue(
             &site.domain,
             &alternates,
-            pingwaf_server::site_cert::SITE_CERT_DAYS,
+            wafred_server::site_cert::SITE_CERT_DAYS,
         )
         .expect("a site certificate must be issuable");
         let mut ssl = acme_ssl();
@@ -5207,7 +6088,7 @@ mod tests {
 
         let config = cached_rules_to_pingap_config(
             &one_site_cache(site),
-            Path::new("/tmp/pingwaf-test-cache"),
+            Path::new("/tmp/wafred-test-cache"),
         )
         .expect("config should build");
 
@@ -5470,6 +6351,7 @@ mod tests {
             acme_enabled: true,
             acme_email: "admin@example.com".to_string(),
             acme_challenge_type: "AcmeHttp01".to_string(),
+            pq_mode: String::new(),
             acme_dns_provider: String::new(),
             acme_dns_config: HashMap::new(),
             min_tls_version: String::new(),
@@ -5499,6 +6381,43 @@ mod tests {
         assert_eq!(cert.domains.as_deref(), Some("a.example.com"));
         assert_eq!(cert.dns_challenge, None);
         assert_eq!(cert.dns_provider, None);
+    }
+
+    /// Issue #132: while an ACME order is pending the site is served by the
+    /// generated leaf (the control plane keeps it as the fallback). The same
+    /// entry has to keep the ACME marker, or keeping the site reachable would
+    /// silently stop the order from ever completing.
+    #[test]
+    fn a_fallback_leaf_does_not_disable_the_acme_order() {
+        let mut site = site_rules("site1", "sub.example.com");
+        site.upstreams = vec![pool("", vec![peer("10.0.0.1:8080")])];
+        let mut ssl = acme_ssl();
+        ssl.cert_pem = "LEAF".to_string();
+        ssl.key_pem = "LEAFKEY".to_string();
+        ssl.acme_enabled = true;
+        site.ssl_config = Some(ssl);
+
+        let config = cached_rules_to_pingap_config(
+            &one_site_cache(site),
+            Path::new("/tmp/wafred-test-cache"),
+        )
+        .expect("config should build");
+
+        let cert = config
+            .certificates
+            .get("site1_cert")
+            .expect("the fallback leaf is served while the order runs");
+        assert_eq!(cert.domains.as_deref(), Some("sub.example.com"));
+        assert_eq!(
+            cert.tls_cert.as_deref(),
+            Some("LEAF"),
+            "the leaf must be present, or the handshake has nothing to present"
+        );
+        assert_eq!(
+            cert.acme.as_deref(),
+            Some("http://admin@example.com"),
+            "keeping the leaf must not drop the pending order"
+        );
     }
 
     #[test]
@@ -5691,6 +6610,34 @@ mod tests {
     }
 
     #[test]
+    fn hurricane_electric_renewal_uses_the_fixed_endpoint() {
+        let mut ssl = acme_ssl();
+        ssl.acme_challenge_type = "AcmeDns01".into();
+        ssl.acme_dns_provider = "Hurricane-Electric".into();
+        ssl.acme_dns_config = HashMap::from([
+            ("username".into(), "user+issuer@example.com".into()),
+            ("password".into(), "pass &+#".into()),
+        ]);
+
+        ssl.cert_pem = "issued PEM".into();
+        ssl.key_pem = "issued key".into();
+        let cert =
+            site_certificate_conf(&ssl, "example.com,*.example.com".into())
+                .expect("Hurricane Electric ACME config");
+        assert!(cert.acme.is_some());
+        assert_eq!(cert.tls_cert.as_deref(), Some("issued PEM"));
+        assert_eq!(cert.dns_challenge, Some(true));
+        assert_eq!(cert.dns_provider.as_deref(), Some("he"));
+        assert_eq!(
+            pingap_config::parse_he_service_url(
+                cert.dns_service_url.as_deref().expect("HE URL")
+            )
+            .unwrap(),
+            ("user+issuer@example.com".into(), "pass &+#".into()),
+        );
+    }
+
+    #[test]
     fn regional_endpoint_applies_only_to_huawei() {
         let config = HashMap::from([("region".into(), "test-region".into())]);
         for (provider, endpoint) in [
@@ -5790,9 +6737,9 @@ tls_key = \"NEWKEY\"
     fn cache_plugin_is_wired_by_the_type_policy_alone() {
         let mut site = site_rules("site1", "a.example.com");
         site.upstreams = vec![pool("", vec![peer("10.0.0.1:8080")])];
-        site.cache_settings = Some(pingwaf_agent::cache::SiteCacheSettings {
-            type_policy: Some(pingwaf_agent::cache::CacheTypePolicy {
-                web_assets: Some(pingwaf_agent::cache::CacheTypeCategory {
+        site.cache_settings = Some(wafred_agent::cache::SiteCacheSettings {
+            type_policy: Some(wafred_agent::cache::CacheTypePolicy {
+                web_assets: Some(wafred_agent::cache::CacheTypeCategory {
                     enabled: true,
                     edge_ttl_seconds: 3600,
                     browser_ttl_seconds: 60,
@@ -5817,9 +6764,9 @@ tls_key = \"NEWKEY\"
     fn cache_plugin_is_absent_when_every_policy_category_is_disabled() {
         let mut site = site_rules("site1", "a.example.com");
         site.upstreams = vec![pool("", vec![peer("10.0.0.1:8080")])];
-        site.cache_settings = Some(pingwaf_agent::cache::SiteCacheSettings {
-            type_policy: Some(pingwaf_agent::cache::CacheTypePolicy {
-                web_assets: Some(pingwaf_agent::cache::CacheTypeCategory {
+        site.cache_settings = Some(wafred_agent::cache::SiteCacheSettings {
+            type_policy: Some(wafred_agent::cache::CacheTypePolicy {
+                web_assets: Some(wafred_agent::cache::CacheTypeCategory {
                     enabled: false,
                     edge_ttl_seconds: 3600,
                     browser_ttl_seconds: 60,
