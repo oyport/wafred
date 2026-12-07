@@ -50,7 +50,7 @@ RUN npm run build
 
 # ─── Stage 2: Rust Builder ───────────────────────────────────────────────────
 # Rust image tracks the stable toolchain used by the release workflow.
-FROM mirror.gcr.io/library/rust:1.100.0-bookworm AS builder
+FROM mirror.gcr.io/library/rust:1.100.1-bookworm AS builder
 ARG TARGETARCH
 
 # SYNC: keep this list in lockstep with ci.yml / release.yml
