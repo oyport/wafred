@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/authStore'
 import { hasAdminViewAccess } from '@/lib/permissions'
 
 import { LoginPage } from '@/pages/LoginPage'
+import { OidcCallbackPage } from '@/pages/OidcCallbackPage'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { SitesListPage } from '@/pages/SitesListPage'
 import { SiteDetailPage } from '@/pages/SiteDetailPage'
@@ -19,6 +20,9 @@ import { AssistantPage } from '@/pages/AssistantPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { NotificationsPage } from '@/pages/NotificationsPage'
 import { AccountPage } from '@/pages/AccountPage'
+import { AdminAuthPage } from '@/pages/AdminAuthPage'
+import { SiteAuthPage } from '@/pages/SiteAuthPage'
+import { ApiKeysPage } from '@/pages/ApiKeysPage'
 import { ProfilePage } from '@/pages/ProfilePage'
 import { SystemPage } from '@/pages/SystemPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
@@ -73,6 +77,11 @@ export const router = createBrowserRouter([
     element: <LoginPage />,
     // A render error shows the recoverable console error page instead of
     // React Router's developer screen (issue #135).
+    errorElement: <RouteErrorPage />,
+  },
+  {
+    path: '/login/oidc/callback',
+    element: <OidcCallbackPage />,
     errorElement: <RouteErrorPage />,
   },
   {
@@ -142,7 +151,25 @@ export const router = createBrowserRouter([
       { path: 'policies/delivery', element: <GlobalDeliveryPolicyPage /> },
       { path: 'ssl', element: <GlobalSslPage /> },
       { path: 'traffic', element: <GlobalTrafficPage /> },
+      // The old aggregate page forwards bookmarks to the split surfaces.
       { path: 'account', element: <AccountPage /> },
+      {
+        path: 'admin-auth',
+        element: (
+          <RequireAdmin>
+            <AdminAuthPage />
+          </RequireAdmin>
+        ),
+      },
+      {
+        path: 'site-auth',
+        element: (
+          <RequireAdmin>
+            <SiteAuthPage />
+          </RequireAdmin>
+        ),
+      },
+      { path: 'api-keys', element: <ApiKeysPage /> },
       // Personal settings (profile, password, passkeys) — reached from the
       // top-right user menu, deliberately absent from the sidebar.
       { path: 'profile', element: <ProfilePage /> },

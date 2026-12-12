@@ -5,10 +5,46 @@
 | Requirement | Minimum | Recommended |
 |-------------|---------|-------------|
 | OS | Linux (amd64/arm64), macOS | Ubuntu 22.04+, Debian 12+ |
+| CPU | x86-64 baseline (SSE2) or arm64 | — |
 | PostgreSQL | 14+ | 16+ — native packages follow the distribution (`postgresql-18` on Ubuntu 26.04, `postgresql-16` on 24.04); check with `apt-cache search --names-only '^postgresql-[0-9]+$'` |
 | RAM | 512 MB | 2 GB+ |
 | Disk | 1 GB | 10 GB+ (logs, cache) |
 | Ports | 80, 443, 9080, 9090 | — |
+
+## CPU compatibility
+
+Release binaries are built for the **x86-64 baseline**, not for the build
+machine's CPU. That matters on NAS boxes, Celeron N5105/Jasper Lake systems and
+VMs whose hypervisor masks AVX/AVX-512: an `invalid opcode` trap means the
+binary contains an instruction the CPU does not implement, not a Docker or
+kernel failure.
+
+Check the host and the image:
+
+```bash
+grep -m1 '^flags' /proc/cpuinfo
+docker run --rm --entrypoint pingwaf ghcr.io/shuaizend/pingwaf:0.33.31 --version
+```
+
+A CPU without `avx512f` running a binary that contains `%zmm` instructions will
+trap. Release builds pin `-C target-cpu=x86-64` for Rust and
+`-march=x86-64 -mtune=generic` for C dependencies; a locally built image must
+do the same:
+
+```bash
+RUSTFLAGS="-C target-cpu=x86-64" \
+CFLAGS="-march=x86-64 -mtune=generic" \
+CXXFLAGS="-march=x86-64 -mtune=generic" \
+cargo build --release --features full
+```
+
+If the trap persists, inspect the binary with `objdump -d … | grep -c '%zmm'`.
+A non-zero count from a Rust-only build means the build environment injected a
+higher `target-cpu`/`RUSTFLAGS`; a count coming from `aws-lc`/`mimalloc` means a
+native C build slipped through. Rebuild those dependencies with the same
+baseline flags (or switch the JWT crypto backend away from AWS-LC) before
+shipping the image. The `veth… entered disabled state` lines around the trap
+are Docker cleaning up the restarting container, not the cause.
 
 ## Quick Start (Docker Compose)
 
@@ -418,6 +454,7 @@ and therefore no file key:
 | `WAFRED_PASSKEY_RP_NAME` | `WAFred` | Relying party name shown by the authenticator |
 | `WAFRED_PASSKEY_RP_ID` | derived from the request | Relying party ID, i.e. the effective domain |
 | `WAFRED_PASSKEY_ORIGIN` | derived from the request | Origin the dashboard is served from |
+| `WAFRED_PUBLIC_URL` | unset | Canonical public console origin used for console OIDC callbacks |
 | `WAFRED_PASSKEY_TRUST_FORWARDED_PROTO` | `false` | Believe `X-Forwarded-Proto` when deriving the origin |
 | `WAFRED_MALLOC_PURGE_DELAY_MS` | derived from memory ceiling | Allocator purge delay in **milliseconds** (mimalloc `mi_option_purge_delay`). Overrides the automatic bucketing (<1 GB → 0, 1-4 GB → 250, 4-16 GB → 500, >16 GB → 1000); `-1` disables purging. The standard `MIMALLOC_PURGE_DELAY` is honoured as a fallback |
 | `MIMALLOC_ARENA_RESERVE` | `67108864` (images, Compose, systemd) | Initial arena reservation size in bytes (64 MiB), not a heap limit; must be set before the process starts |
@@ -498,7 +535,10 @@ are listed against it below; the dash in a table entry means the setting has no
 | `WAFRED_PASSKEY_RP_NAME` | — |
 | `WAFRED_PASSKEY_RP_ID` | — |
 | `WAFRED_PASSKEY_ORIGIN` | — |
+| `WAFRED_PUBLIC_URL` | — |
 | `WAFRED_PASSKEY_TRUST_FORWARDED_PROTO` | — |
+| `WAFRED_CONTROL_PLANE_PEEK_TIMEOUT_SECS` | — (control-plane TLS listener; default `5`, clamped `1`–`120`) |
+| `WAFRED_CONTROL_PLANE_HANDSHAKE_TIMEOUT_SECS` | — (TLS handshake timeout; default `10`, clamped `1`–`120`) |
 | `WAFRED_MODE` | CLI mode (`all-in-one`, `server`, `agent`) |
 | `WAFRED_SERVER_URL` | `agent.server_url` |
 | `WAFRED_SERVER_CA_CERT` | `agent.server_ca_cert` |
@@ -507,6 +547,8 @@ are listed against it below; the dash in a table entry means the setting has no
 | `WAFRED_CACHE_DIR` | `agent.cache_dir` |
 | `WAFRED_FAIL_OPEN` | `agent.fail_open` |
 | `WAFRED_METRICS_SHIP_INTERVAL` | `agent.metrics_ship_interval_secs` |
+| `WAFRED_LISTEN_HTTP_ADDR` | — (data-plane HTTP listener; default `[::]:80`) |
+| `WAFRED_LISTEN_HTTPS_ADDR` | — (data-plane HTTPS listener; default `[::]:443`) |
 | `WAFRED_ES_ENABLED` | — Elasticsearch shipper toggle |
 | `WAFRED_ES_URLS` | — Elasticsearch URLs (comma-separated) |
 | `WAFRED_ES_INDEX_PREFIX` | — ES index prefix |
@@ -856,14 +898,14 @@ instance owning the domain's port 80.
 
 ### Manual Certificates
 
-Upload PEM-encoded certificate and key through the dashboard or API:
+Upload the PEM-encoded certificate and key through the dashboard or API.
+The control plane reads the domains from the leaf certificate's DNS SANs.
 
 ```bash
 curl -k -X POST https://localhost:9080/api/v1/sites/{site_id}/certificates \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "domain": "example.com",
     "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
     "key_pem": "-----BEGIN PRIVATE KEY-----\n..."
   }'

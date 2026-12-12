@@ -13,7 +13,7 @@ use crate::api::sites::{create_site_for_user, CreateSiteRequest};
 use crate::auth::password::{hash_password, verify_password};
 use crate::models::security_events::{access_logs, security_events};
 use crate::models::{
-    api_key, passkey_credential, role, site, site_status, user,
+    api_key, auth_source, passkey_credential, role, site, site_status, user,
 };
 
 const ENABLED_ENV: &str = "WAFRED_DEMO_ENABLED";
@@ -177,6 +177,8 @@ pub async fn sync_account(db: &DatabaseConnection) -> Result<()> {
         id: Set(Uuid::new_v4()),
         email: Set(credentials.email),
         password_hash: Set(hash_password(&credentials.password)?),
+        auth_source: Set(auth_source::LOCAL.to_string()),
+        break_glass: Set(false),
         name: Set(Some("WAFred Demo".to_string())),
         role: Set(role::AUDITOR.to_string()),
         disabled: Set(false),

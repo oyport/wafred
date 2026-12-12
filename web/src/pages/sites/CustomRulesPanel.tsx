@@ -62,8 +62,11 @@ export function CustomRulesPanel() {
   const [groupName, setGroupName] = useState('')
 
   const rulesQuery = useQuery({
-    queryKey: ruleKeys.list(siteId, { search: debouncedSearch || undefined }),
-    queryFn: () => rulesApi.list(siteId, { search: debouncedSearch || undefined }),
+    // The list is filtered in the console, not by the API: the posture
+    // banner and the empty state must describe the site's whole rule set,
+    // not the current search result.
+    queryKey: ruleKeys.list(siteId),
+    queryFn: () => rulesApi.list(siteId),
     // Keep the page envelope: `total` tells the table whether it is showing
     // everything or only the first page, which a bare `items` array cannot.
     select: (page) => page,
@@ -119,7 +122,14 @@ export function CustomRulesPanel() {
   const effectiveParanoia = settings?.paranoia_level ?? waf.paranoia_level
 
   const visibleRules = useMemo(() => {
+    const needle = debouncedSearch.trim().toLowerCase()
     const filtered = allRules.filter((r) => {
+      if (needle) {
+        const haystack = [r.name, r.description ?? '', r.expression, ...r.tags]
+          .join('\n')
+          .toLowerCase()
+        if (!haystack.includes(needle)) return false
+      }
       if (groupFilter === 'none' && r.group_id !== null) return false
       if (groupFilter && groupFilter !== 'none' && r.group_id !== groupFilter) return false
       if (enabledFilter === 'enabled' && !r.enabled) return false
@@ -128,7 +138,7 @@ export function CustomRulesPanel() {
     })
     // Lowest priority number runs first — that is the order the agents use.
     return [...filtered].sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name))
-  }, [allRules, groupFilter, enabledFilter])
+  }, [allRules, debouncedSearch, groupFilter, enabledFilter])
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ruleKeys.all(siteId) })
@@ -150,7 +160,7 @@ export function CustomRulesPanel() {
       // The cache stores the raw `Page<Rule>` returned by `queryFn`; writing
       // a bare `Rule[]` here would corrupt `select: (page) => page.items`.
       queryClient.setQueryData<Page<Rule>>(
-        ruleKeys.list(siteId, { search: debouncedSearch || undefined }),
+        ruleKeys.list(siteId),
         (prev) => applyRuleToPage(prev, saved),
       )
       invalidate()
@@ -233,21 +243,21 @@ export function CustomRulesPanel() {
     }
   }
 
-  // Deep link from the log console: /sites/:siteId/security/protection?rule=<id>
-  // opens that rule's dialog once the list has loaded. `null` until the first
-  // matching pass, so a link present at mount still opens; the param is
-  // stripped on close so revisiting the same link opens the dialog again.
+  // The linked rule can be outside the current search or the first page.
   const requestedRuleId = searchParams.get('rule')
+  const listedRule = allRules.find((rule) => rule.id === requestedRuleId)
+  const requestedRuleQuery = useQuery({
+    queryKey: ruleKeys.detail(siteId, requestedRuleId ?? ''),
+    queryFn: () => rulesApi.get(siteId, requestedRuleId ?? ''),
+    enabled: canWrite && Boolean(requestedRuleId) && !rulesQuery.isPending && !listedRule,
+  })
+  const requestedRule = listedRule ?? requestedRuleQuery.data
   const [lastRequestedRuleId, setLastRequestedRuleId] = useState<string | null>(null)
-  if (
-    canWrite &&
-    requestedRuleId &&
-    !rulesQuery.isPending &&
-    requestedRuleId !== lastRequestedRuleId
-  ) {
-    setLastRequestedRuleId(requestedRuleId)
-    const rule = allRules.find((r) => r.id === requestedRuleId)
-    if (rule) openEdit(rule)
+  if (canWrite && requestedRule && requestedRule.id !== lastRequestedRuleId) {
+    setLastRequestedRuleId(requestedRule.id)
+    openEdit(requestedRule)
+  } else if (!requestedRuleId && lastRequestedRuleId !== null) {
+    setLastRequestedRuleId(null)
   }
 
   /* ── Columns ─────────────────────────────────────────────────────── */

@@ -33,7 +33,7 @@
 # image resolve step before any layer cache can help.
 # Node version is pinned in lockstep with ci.yml / release.yml; bump this
 # patch version when a Node security release ships.
-FROM mirror.gcr.io/library/node:26.13.1-alpine AS frontend-builder
+FROM mirror.gcr.io/library/node:26.14.0-alpine AS frontend-builder
 
 WORKDIR /app/web
 
@@ -49,8 +49,7 @@ COPY web/ ./
 RUN npm run build
 
 # ─── Stage 2: Rust Builder ───────────────────────────────────────────────────
-# Rust image tracks the stable toolchain used by the release workflow.
-FROM mirror.gcr.io/library/rust:1.100.0-bookworm AS builder
+FROM mirror.gcr.io/library/rust:1.100.1-bookworm AS builder
 ARG TARGETARCH
 
 # SYNC: keep this list in lockstep with ci.yml / release.yml

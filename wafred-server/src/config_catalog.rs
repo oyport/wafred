@@ -12,8 +12,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub const SNAPSHOT_SCHEMA: i64 = 3;
-pub const INSTANCE_SETTING_KEYS: [&str; 3] =
-    ["notification_settings", "login_security", "passkey_enabled"];
+pub const INSTANCE_SETTING_KEYS: [&str; 4] = [
+    "notification_settings",
+    "login_security",
+    "passkey_enabled",
+    "proxy.client_max_body_size",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionScope {
@@ -632,6 +636,29 @@ mod tests {
             .map(|table| table.name)
             .collect();
         assert_eq!(names.len(), 44, "table names must be unique");
+    }
+
+    #[test]
+    fn console_auth_is_security_state_not_config_snapshot_data() {
+        let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
+            .into_iter()
+            .map(|table| table.name)
+            .collect();
+        for forbidden in [
+            "console_auth_settings",
+            "console_oidc_providers",
+            "console_user_identities",
+            "console_role_mappings",
+            "console_oidc_states",
+            "console_oidc_codes",
+            "users",
+            "login_history",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "{forbidden} must not enter config snapshots/restore"
+            );
+        }
     }
 
     #[test]

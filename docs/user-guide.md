@@ -23,9 +23,17 @@ The dashboard provides:
 - **Sites**: Manage protected websites
 - **Agents**: Monitor connected data-plane agents
 - **Logs**: Security events and access logs
-- **Account**: Profile, password, personal API keys and (for
-  administrators) user management
+- **Console authentication** (administrators): console accounts, roles and
+  future sign-in policy
+- **Site authentication** (administrators): identity providers and visitor
+  accounts used by protected sites
+- **API keys**: personal API credentials; profile, password and passkeys live
+  in the top-right **Account settings** menu
 - **Settings**: Elasticsearch, global preferences, origin certificate verification, control-plane HTTPS. Administrator-only pages (**Config versions**, **Lifecycle**) redirect other roles to the dashboard. System observation lives on the dedicated **/system** page (admin-only, from the account dropdown) rather than the settings page.
+- **Settings → Request body limit** sets the deployment-wide `client_max_body_size`
+  for generated proxy locations (default `16MB`; `0` = unlimited). It applies
+  only where a site has no explicit cap of its own and is pushed to connected
+  agents immediately.
 - **Config versions**: every configuration snapshot, with per-table diff and rollback
 
 ## Adding a Website
@@ -143,13 +151,38 @@ trusted header instead:
 | Setting | Description |
 |---------|-------------|
 | Front-end CDN / reverse proxy | Enables header-based client IP resolution |
-| Trusted header | Which header carries the client IP; defaults to `X-Forwarded-For` (`CF-Connecting-IP`, `X-Real-IP`, `True-Client-IP` and `Forwarded` are also offered) |
-| Trust last hop only | Use only the right-most value of the header and discard everything else |
+| Trusted header | Which header carries the client IP. `X-Forwarded-For` is the default; `CF-Connecting-IP`, `X-Real-IP` and `True-Client-IP` are presets, and **Custom…** accepts any other header your CDN sets (e.g. `cdn-src-ip`) |
+| Trust last hop only | Use only the right-most `X-Forwarded-For` value and discard everything else. Ignored for any other header |
+| Trusted proxy ranges | Addresses/CIDRs (or IP groups) whose connections may set the trusted header; empty trusts no one |
 
 With trust enabled, IP block lists, rate limiting (CC), access rules and the
 client IP recorded in logs are all derived from that header. Only enable it
 when every request really passes through the proxy — otherwise visitors could
 spoof their IP by sending the header themselves.
+
+**Custom trusted header.** A CDN that does not use one of the four presets
+(e.g. it sets `CDN-Src-IP`) is configured by choosing **Custom…** and typing
+the name. The value is trimmed and lower-cased, must be a valid HTTP header
+name of at most 64 characters, and is read as a **single** address — a request
+carrying that header twice falls back to the TCP peer instead of picking one.
+Names that cannot carry a client IP are refused with `400`: hop-by-hop and
+framing headers (`connection`, `transfer-encoding`, `host`,
+`content-length`, …), credential headers (`authorization`, `cookie`,
+`set-cookie`) and the standardized `Forwarded` header. `Forwarded` is
+rejected because the data plane does not parse its `for=` syntax; use
+`X-Forwarded-For`, which carries the same information in the de-facto format.
+Clearing the field (or turning trust off) resets it to `X-Forwarded-For`.
+
+**Trusted peers are required.** The header is believed only when the direct
+TCP peer falls inside the trusted proxy ranges; every other connection keeps
+its own address and the header is ignored. Two consequences follow:
+
+- The ranges must list the proxy hop that actually connects to the edge —
+  Cloudflare's edge ranges (use the built-in IP group) for a Cloudflare
+  front, the load balancer's subnet for an internal one.
+- Keep the ranges as narrow as possible. A broad range (`0.0.0.0/0`, a whole
+  cloud region) lets any host inside it forge the header and impersonate a
+  visitor's IP, which defeats IP block lists and CC rules.
 
 ### Forwarded headers to the origin
 
@@ -775,10 +808,10 @@ stays `pending` until an issuer is designated or the PEM is uploaded.
 Sites → [site] → Certificates → Add → Upload
 ```
 
-Provide:
-- Certificate (PEM format, including chain)
-- Private key (PEM format)
-- Domain names covered
+Provide the PEM certificate chain with the leaf first, and its matching PEM
+private key. The leaf must contain at least one DNS Subject Alternative Name
+(SAN). The server derives the covered domains from the DNS SANs, and the
+console displays them after upload.
 
 ### Upload without a site, bind later
 
@@ -788,7 +821,7 @@ multi-hostname SAN certificate) will serve several sites. The row lands
 **unbound**: no site owns it, nothing serves it, and its status follows its
 own validity dates. From there:
 
-1. **Upload** — `POST /api/v1/certificates` with `domain`, `cert_pem` and
+1. **Upload** — `POST /api/v1/certificates` with `cert_pem` and
    `key_pem` (no `site_id`).
 2. **Bind each site** — `POST /api/v1/certificates/{id}/bindings` with
    `{"site_id": "…"}`. Binding fails with `400` when the certificate does not
@@ -1105,6 +1138,15 @@ The compiled challenge scripts are injected at
 `{{ challenge_scripts | safe }}`; the required DOM ids and the no-`<script>`
 rule are described under [Challenges](#challenges-cc-protection).
 
+### Automatic bans after WAF blocks
+
+Under **Site → Protection → WAF**, configure how many blocked requests from
+one source IP trigger a temporary ban. Each Agent counts blocks for the site
+over the configured window. A ban expires at the configured time even if more
+requests arrive while it is active. Upgrade existing Agents before changing
+the policy. Existing sites keep the previous 600-second ban after one block
+until you change the settings. New sites start with automatic bans disabled.
+
 ## Log Management
 
 ### Viewing Logs
@@ -1112,12 +1154,22 @@ rule are described under [Challenges](#challenges-cc-protection).
 **Security Events**: `Logs → Security`
 - Filtered by site, rule, action, time range
 - Shows matched rule, client IP, request details
+- Use **Quick Allow** on a WAF block event with an identified rule to create
+  an exception. Review the rule name and prefilled request conditions before
+  saving. Matching requests skip that rule. Other WAF checks still apply.
+  Manage the saved exception in the site's custom rules list. Upgrade the
+  serving Agents before creating exceptions.
 
 **Access Logs**: `Logs → Access`
 - All proxied requests with timing information
 - Filter by status code, path, client IP
+- The response status is what the client received. Upstream status is shown
+  when the log records an origin address and status.
 - Request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. Headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
 - Static-asset requests (path ending in a configured suffix) that triggered no security rule are not recorded when the deployment-wide filter is on — see [Log Retention](#log-retention). Requests that did trigger a rule always appear here
+
+Traffic and threat charts count recorded `block` events. An origin's 403 or
+429 is visible through the HTTP status filter.
 
 #### Unassigned (no Host header) traffic
 
@@ -1201,24 +1253,63 @@ Purge old logs manually:
 Logs → Purge (select age threshold)
 ```
 
-## Account & User Management
+## Authentication & API Keys
 
-**Account** is a top-level menu, separate from Settings. It holds the signed-in
-user's profile, password, API keys, and — for administrators — the user list.
+Authentication is split by domain:
+
+- **Platform → Console auth** (administrators) manages dashboard accounts and
+  the identities that may sign in to the console.
+- **Security Assets → Site auth** (administrators) manages the deployment-wide
+  OpenID Connect providers and visitor accounts that protected sites use.
+- **Platform → API keys** holds personal API credentials for every account.
+
+The old `/account` page forwards to these surfaces, including its former
+section hashes. Profile, password and passkeys stay in the top-right
+**Account settings** menu.
+
+### Console OIDC (administrators)
+
+**Platform → Console auth → OIDC providers** adds identity providers that only
+the console can use. They are separate from **Security Assets → Site auth**
+providers: a console client secret is never included in a site or Agent bundle.
+
+- Register the callback URL shown by the provider dialog at the IdP.
+- A provider can be used for explicit identity linking first. **Users** →
+  edit an account → **Link OIDC identity** starts the link flow.
+- Optional **Auto-provision users** requires at least one enabled role
+  mapping. A new user is created only when a mapping matches and the email is
+  verified; an existing local email is refused and must be linked explicitly.
+- Role mappings map a claim (`groups`, `realm_access.roles`, …) to
+  `admin`/`auditor`/`viewer`; first enabled match by priority wins.
+- A claim that is absent from the ID token is skipped. If the identity
+  provider does not return `groups`, map `email` with `eq` to the address that
+  should receive the role instead. Auto-provisioning still requires a matching
+  enabled mapping, `email_verified=true`, and no existing console account with
+  that email; an existing account must be linked explicitly.
+
+**Login policy** controls Password, Passkey and OIDC independently. OIDC-only
+is refused unless a local **break-glass** administrator and an enabled OIDC
+administrator identity exist. The break-glass account may still use its local
+password through the emergency link; the server also offers
+`pingwaf user reset-password --break-glass` for shell-level recovery (it restores a local admin and marks it as the emergency account).
+
+Console OIDC settings are excluded from config versions/restore; use database
+backups for them. Set `WAFRED_PUBLIC_URL` to the canonical console origin when
+the console is behind a proxy.
 
 ### Profile & Password
 
 Update your display name and email, or change your password (current password
 required; the new one must be at least 8 characters). Changing the password,
 or the email you sign in with, signs you out everywhere — including this
-browser — so you are asked to sign in again. Your personal API keys live on the
-same page: any account can mint keys for itself, but only an administrator's
-key can carry more than `read` (a non-administrator's request is silently
-narrowed to `read`).
+browser — so you are asked to sign in again. Your personal API keys live under
+**Platform → API keys**: any account can mint keys for itself, but only an
+administrator's key can carry more than `read` (a non-administrator's request
+is silently narrowed to `read`).
 
 ### User Management (administrators)
 
-Administrators see a **Users** card on the Account page:
+Administrators see a **Users** card on **Platform → Console auth**:
 
 - **Create** accounts with an email, initial password and role
 - **Disable** accounts — a disabled account cannot sign in, and its existing
@@ -1274,7 +1365,7 @@ key. An explicitly configured secret always wins.
 
 ### Adding Agents
 
-1. Generate an API key: **Account → API keys → Create**
+1. Generate an API key: **Platform → API keys → Create**
 2. Install the agent on the edge server:
    ```bash
    wafred agent --server-url https://control-plane:9090 --server-ca-cert /var/lib/wafred/data/grpc-ca.pem --api-key YOUR_KEY
@@ -1971,7 +2062,7 @@ Settings → MCP server
 
 Every deployment hosts an MCP (Model Context Protocol) endpoint at `/mcp` on the console origin, so external AI agents — Claude Code, IDE copilots, scripts — can inspect and operate the firewall. The Settings card shows the live endpoint, the tool inventory (write tools tagged), and copy-paste client snippets.
 
-To connect a client you need an API key (**Account → API keys**) with the `read` permission; add `write`, whose owner must be an administrator, for the two tools that change state. Then paste the card's JSON into the client, or for Claude Code run:
+To connect a client you need an API key (**Platform → API keys**) with the `read` permission; add `write`, whose owner must be an administrator, for the two tools that change state. Then paste the card's JSON into the client, or for Claude Code run:
 
 ```bash
 claude mcp add --transport http wafred https://waf.example.com:9080/mcp \

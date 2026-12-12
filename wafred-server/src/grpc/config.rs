@@ -1249,6 +1249,14 @@ fn waf_config_to_proto(
     let enabled = waf_enabled;
 
     WafConfig {
+        auto_ban: Some(
+            settings
+                .map(|row| {
+                    crate::api::waf_settings::read_auto_ban(&row.auto_ban)
+                })
+                .unwrap_or(wafred_proto::WafAutoBan::RECOMMENDED),
+        ),
+        rule_exceptions: Vec::new(),
         enabled,
         mode,
         // Detection sensitivity is a site-level setting; it is deliberately
@@ -1361,10 +1369,7 @@ fn ip_group_to_proto(row: &ip_groups::Model, compact: bool) -> IpAccessRule {
 }
 
 /// Converts stored geo rules into the protocol representation.
-fn geo_to_proto(
-    row: Option<&geo_rules::Model>,
-    exempt_ips: Vec<String>,
-) -> GeoConfig {
+fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
     match row {
         Some(g) => GeoConfig {
             enabled: g.enabled,
@@ -1383,7 +1388,7 @@ fn geo_to_proto(
             action: action::to_proto(&g.action),
             path: g.path.clone(),
             match_type: path_match_type(&g.match_type),
-            exempt_ips,
+            exempt_ips: g.exempt_ips.clone(),
         },
         None => GeoConfig {
             enabled: false,
@@ -1862,13 +1867,6 @@ pub async fn build_rule_bundle_with_groups(
         .collect();
     let referenced_groups = load_referenced_groups(db, &ip_rules).await?;
     let geo_row = load_geo_rules(db, site_row.id).await?;
-    // Exempt IPs are a global-baseline feature: only sites that inherit the
-    // geo policy pick them up; custom sites use their own IP allow rules.
-    let geo_exempt_ips = if geo_row.as_ref().is_some_and(|r| r.inherit_global) {
-        globals.parsed_geo().exempt_ips
-    } else {
-        Vec::new()
-    };
     let geo = crate::api::global_policies::resolve_geo(geo_row, &globals);
     let challenge = crate::api::global_policies::resolve_challenge(
         load_challenge_settings(db, site_row.id).await?,
@@ -1953,6 +1951,10 @@ pub async fn build_rule_bundle_with_groups(
             mode: setting.mode,
             value: setting.value,
         });
+    // Deployment-wide request-body cap. A read failure leaves the field
+    // unset, which makes the data plane keep its historical 16 MB default.
+    let client_max_body_size =
+        crate::api::proxy_settings::load_bytes(db).await.ok();
     let log_settings =
         crate::api::log_retention::load(db)
             .await
@@ -1987,11 +1989,35 @@ pub async fn build_rule_bundle_with_groups(
         .iter()
         .filter(|rule| {
             rule.managed_rule_id.is_none()
+                && rule.skip_rule_id.is_none()
                 && rule
                     .group_id
                     .is_none_or(|group_id| enabled_groups.contains(&group_id))
         })
         .map(rule_to_proto)
+        .collect();
+
+    let mut waf = waf_config_to_proto(
+        &custom_rules,
+        &managed_rules,
+        &groups,
+        waf_settings.as_ref(),
+    );
+    waf.rule_exceptions = rules_rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row.action == action::LOG
+                && row.mode == mode::MONITOR
+                && row.managed_rule_id.is_none()
+                && row.group_id.is_none_or(|id| enabled_groups.contains(&id))
+        })
+        .filter_map(|row| {
+            Some(wafred_proto::WafRuleException {
+                target_rule_id: row.skip_rule_id.clone()?,
+                expression: row.expression.clone(),
+            })
+        })
         .collect();
 
     // The complete tunnel policy rides in every bundle (like `site_policies`),
@@ -2005,12 +2031,7 @@ pub async fn build_rule_bundle_with_groups(
         // Filled in below, once every other field is final.
         config_hash: String::new(),
         updated_at: to_timestamp(site_row.updated_at),
-        waf: Some(waf_config_to_proto(
-            &custom_rules,
-            &managed_rules,
-            &groups,
-            waf_settings.as_ref(),
-        )),
+        waf: Some(waf),
         rate_limit_rules: rate_limits.iter().map(rate_limit_to_proto).collect(),
         ip_groups: if compact {
             Vec::new()
@@ -2032,7 +2053,7 @@ pub async fn build_rule_bundle_with_groups(
             })
             .chain(ip_groups.iter().map(|row| ip_group_to_proto(row, compact)))
             .collect(),
-        geo: Some(geo_to_proto(geo.as_ref(), geo_exempt_ips)),
+        geo: Some(geo_to_proto(geo.as_ref())),
         cache_rules: caches
             .iter()
             .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
@@ -2077,6 +2098,7 @@ pub async fn build_rule_bundle_with_groups(
         tunnels,
         tunnel_settings: Some(tunnel_settings),
         server_header,
+        client_max_body_size,
     };
 
     bundle.config_hash = fingerprint(&bundle);
@@ -2463,6 +2485,26 @@ mod tests {
     use crate::models::route_match_type;
 
     #[test]
+    fn geo_exempt_ips_reach_agent_config() {
+        let row = geo_rules::Model {
+            id: Uuid::new_v4(),
+            site_id: Uuid::new_v4(),
+            enabled: true,
+            mode: "block_list".into(),
+            countries: vec!["US".into()],
+            blocked_asns: vec![],
+            exempt_ips: vec!["192.0.2.0/24".into()],
+            block_unknown: false,
+            action: "block".into(),
+            path: String::new(),
+            match_type: "prefix".into(),
+            inherit_global: false,
+            updated_at: Utc::now(),
+        };
+        assert_eq!(geo_to_proto(Some(&row)).exempt_ips, vec!["192.0.2.0/24"]);
+    }
+
+    #[test]
     fn forwarded_headers_proto_maps_three_modes() {
         assert_eq!(forwarded_headers_proto("append"), 1);
         assert_eq!(forwarded_headers_proto("replace"), 2);
@@ -2813,6 +2855,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -2872,6 +2915,7 @@ mod tests {
         // permanently empty.
         let seed = rule::Model {
             managed_rule_id: Some("WAFRED-1002".into()),
+            skip_rule_id: None,
             name: "SQL 注入检测".into(),
             expression: "cf.waf.score.sqli ge 40".into(),
             tags: vec!["sqli".into()],
@@ -2907,6 +2951,7 @@ mod tests {
     fn a_monitor_seed_forwards_the_managed_downgrade() {
         let mut seed = rule::Model {
             managed_rule_id: Some("WAFRED-1002".into()),
+            skip_rule_id: None,
             name: "SQL 注入检测".into(),
             ..waf_rule_row()
         };
@@ -2932,6 +2977,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -2953,6 +2999,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3027,6 +3074,7 @@ mod tests {
             monitor_managed_rules: managed_rules,
             body_stage_timeout_secs: DEFAULT_BODY_STAGE_TIMEOUT_SECS,
             inherit_global: false,
+            auto_ban: serde_json::json!(wafred_proto::WafAutoBan::RECOMMENDED),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -3048,6 +3096,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3116,6 +3165,7 @@ mod tests {
             mode: mode::BLOCK.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3164,6 +3214,7 @@ mod tests {
             mode: mode::BLOCK.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

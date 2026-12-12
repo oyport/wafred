@@ -36,6 +36,10 @@ export interface User {
   role: UserRole | string
   /** Demo account; the server rejects persistent changes for this account. */
   is_demo?: boolean
+  /** `local` or `oidc`; OIDC-managed accounts cannot use the password form. */
+  auth_source: 'local' | 'oidc' | string
+  /** The local emergency administrator that bypasses an OIDC-only policy. */
+  break_glass: boolean
   /** First sign-in gate: the account must replace its password. */
   must_change_password: boolean
   /** Disabled accounts cannot sign in (admin user list only). */
@@ -78,6 +82,21 @@ export interface AuthStatus {
     email: string
     password: string
   }
+  /** Whether the local password form is available. */
+  password_enabled: boolean
+  /** Whether console OIDC is enabled. */
+  oidc_enabled: boolean
+  /** All local methods are off; only OIDC (plus break-glass) can sign in. */
+  oidc_only: boolean
+  /** A local emergency administrator exists. */
+  break_glass_available: boolean
+  /** Enabled console-only providers; names and ids only. */
+  oidc_providers: PublicOidcProvider[]
+}
+
+export interface PublicOidcProvider {
+  id: string
+  name: string
 }
 
 /** `api::passkeys::PasskeySummary` */
@@ -107,6 +126,7 @@ export interface UpdateUserRequest {
   email?: string
   role?: string
   disabled?: boolean
+  break_glass?: boolean
 }
 
 export interface UpdateProfileRequest {
@@ -191,7 +211,12 @@ export interface Site {
   tls?: SiteTlsSummary | null
   /** Site sits behind a CDN/proxy: derive the client IP from `trusted_header`. */
   trust_proxy_headers: boolean
-  /** Forwarded header trusted when `trust_proxy_headers` is on. */
+  /**
+   * Header the client IP is read from when `trust_proxy_headers` is on: one
+   * of `x-forwarded-for` / `x-real-ip` / `cf-connecting-ip` /
+   * `true-client-ip`, or any other valid header name a CDN sets (e.g.
+   * `cdn-src-ip`). A non-XFF name is read as a single value.
+   */
   trusted_header: string
   /** Trust only the most recent hop of `x-forwarded-for`. */
   trust_last_hop: boolean
@@ -434,7 +459,11 @@ export interface UpdateSiteRequest {
   plan?: string
   /** Site sits behind a CDN/proxy: derive the client IP from `trusted_header`. */
   trust_proxy_headers?: boolean
-  /** Forwarded header trusted when `trust_proxy_headers` is on. */
+  /**
+   * Header the client IP is read from; trimmed and lower-cased by the server.
+   * Any valid HTTP header name is accepted, an empty string resets it to
+   * `x-forwarded-for`.
+   */
   trusted_header?: string
   /** Trust only the most recent hop of `x-forwarded-for`. */
   trust_last_hop?: boolean
@@ -641,6 +670,8 @@ export interface Rule {
    * URL/expression are read-only — the dialog must not submit other fields.
    */
   managed_rule_id?: string | null
+  skip_rule_id?: string | null
+  skip_rule_name?: string | null
   group_id: string | null
   site_id: string
   name: string
@@ -671,6 +702,7 @@ export interface UpdateGroupRequest {
 }
 
 export interface CreateRuleRequest {
+  skip_rule_id?: string
   name: string
   group_id?: string | null
   description?: string | null
@@ -745,6 +777,13 @@ export const WAF_CATEGORIES: WafCategory[] = [
 
 export const WAF_STACKS: WafStack[] = ['java', 'php', 'python', 'node']
 
+export interface WafAutoBan {
+  enabled: boolean
+  window_secs: number
+  threshold: number
+  duration_secs: number
+}
+
 /** `models::waf_settings::Model` — the persisted site-level grading knobs. */
 export interface WafSettings {
   id: string
@@ -758,6 +797,7 @@ export interface WafSettings {
   advanced_mode: boolean
   /** Body-stage inspection budget in seconds (1-30); 0/missing means 30. */
   body_stage_timeout_secs: number
+  auto_ban: WafAutoBan
   monitor_categories: WafCategory[] | string[]
   monitor_stacks: WafStack[] | string[]
   monitor_managed_rules: string[]
@@ -776,6 +816,7 @@ export interface UpdateWafSettingsRequest {
   paranoia_level?: number
   advanced_mode?: boolean
   body_stage_timeout_secs?: number
+  auto_ban?: WafAutoBan
   monitor_categories?: string[]
   monitor_stacks?: string[]
   monitor_managed_rules?: string[]
@@ -1089,7 +1130,7 @@ export interface RangeQuery {
 
 /**
  * `api::analytics::RangeQuery` + `blocked_only` — `GET /analytics/top-ips`
- * only. `true` filters to IPs with at least one blocked request (server sorts
+ * only. `true` filters to IPs with at least one block event (server sorts
  * by `blocked DESC`); omitted/false keeps the plain "top client IPs" behavior.
  * Kept separate from `RangeQuery` on purpose: no other endpoint accepts it.
  */
@@ -1958,7 +1999,8 @@ export interface CreateSslRequest {
    * certificate is uploaded unbound; ignored by the per-site one.
    */
   site_id?: string | null
-  domain: string
+  /** Required for ACME orders. PEM uploads use the certificate's DNS SANs. */
+  domain?: string
   /** ACME automation. */
   auto_renew?: boolean
   acme_email?: string | null
@@ -2430,6 +2472,10 @@ export type ServerHeaderMode = 'default' | 'custom' | 'hidden'
 export interface ServerHeaderSettings { mode: ServerHeaderMode; value: string }
 export interface UpdateServerHeaderSettingsRequest { mode: ServerHeaderMode; value?: string }
 
+/** Deployment-wide request-body cap for generated proxy locations. */
+export interface ProxySettings { client_max_body_size: string }
+export interface UpdateProxySettingsRequest { client_max_body_size: string }
+
 /**
  * `api::cache::CacheStatusView`. The `configured_*` figures come from the
  * database; the rest comes from agent heartbeats and stays zero until one
@@ -2832,6 +2878,8 @@ export interface GeoConfig {
   countries: string[]
   /** ASN numbers, optionally prefixed with `AS` (e.g. `AS13335`). */
   blocked_asns: string[]
+  /** IP addresses or CIDR ranges exempt from country and ASN restrictions. */
+  exempt_ips?: string[]
   block_unknown: boolean
   action: GeoAction | string
   /** Path scope; empty = every path of the site. */
@@ -3543,4 +3591,83 @@ export interface TagSummary {
 /** `api::tags::TagList` */
 export interface TagList {
   items: TagSummary[]
+}
+
+
+/* ── Console authentication ──────────────────────────────────────── */
+
+export interface ConsoleOidcProvider {
+  id: string
+  name: string
+  enabled: boolean
+  issuer: string
+  client_id: string
+  /** `***` when a secret is stored; empty for a public client. */
+  client_secret: string
+  scopes: string[]
+  auto_provision: boolean
+  allow_private_network: boolean
+  allow_insecure_http: boolean
+  callback_url: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ConsoleOidcProviderInput {
+  name: string
+  enabled?: boolean
+  issuer: string
+  client_id: string
+  client_secret?: string
+  scopes?: string[]
+  auto_provision?: boolean
+  allow_private_network?: boolean
+  allow_insecure_http?: boolean
+}
+
+export interface ConsoleRoleMapping {
+  id: string
+  provider_id: string
+  claim: string
+  operator: 'eq' | 'contains' | 'in' | 'exists'
+  value: string
+  role: UserRole
+  priority: number
+  enabled: boolean
+}
+
+export interface ConsoleRoleMappingInput {
+  claim: string
+  operator: ConsoleRoleMapping['operator']
+  value: string
+  role: UserRole
+  priority: number
+  enabled: boolean
+}
+
+export interface ConsoleIdentity {
+  id: string
+  provider_id: string
+  provider_name: string
+  issuer: string
+  subject: string
+  email_at_link: string | null
+  created_at: string
+  last_login_at: string | null
+}
+
+export interface ConsoleAuthPolicy {
+  password_enabled: boolean
+  passkey_enabled: boolean
+  oidc_enabled: boolean
+  oidc_only: boolean
+  break_glass_admin: { id: string; email: string } | null
+  oidc_admin_count: number
+  enabled_provider_count: number
+  can_enable_oidc_only: boolean
+  blockers: string[]
+}
+
+export interface ConsoleLinkStart {
+  url: string
 }

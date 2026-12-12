@@ -405,7 +405,6 @@ export function GlobalSslPage() {
   }
 
   const submit = () => {
-    const domain = effectiveDomain.trim()
     const siteId = form.siteId
     // ACME issuance serves a site's hostnames through its challenge, so it
     // needs a site up front; manual PEM uploads can stay unbound for now.
@@ -417,10 +416,6 @@ export function GlobalSslPage() {
     // here instead of turning the submit into a 400.
     if (form.mode === 'acme' && !form.acmeEmail.trim()) {
       setFormError(t('pages.sslGlobal.acmeEmailRequired'))
-      return
-    }
-    if (!domain) {
-      setFormError(t('pages.ssl.domainRequired'))
       return
     }
     const dnsConfig = Object.fromEntries(
@@ -448,11 +443,16 @@ export function GlobalSslPage() {
     }
     const payload: CreateSslRequest = {
       ...(siteId ? { site_id: siteId } : {}),
-      domain,
       // `activate` switches the site's TLS choice, which needs a site.
       ...(siteId ? { activate: form.activate } : {}),
     }
     if (form.mode === 'acme') {
+      const domain = effectiveDomain.trim()
+      if (!domain) {
+        setFormError(t('pages.ssl.domainRequired'))
+        return
+      }
+      payload.domain = domain
       payload.auto_renew = form.autoRenew
       payload.acme_challenge_type = form.challengeType
       payload.acme_email = form.acmeEmail.trim()
@@ -1059,18 +1059,20 @@ export function GlobalSslPage() {
                 setForm((f) => ({ ...f, siteId, domain: domain || f.domain }))
               }}
             />
-            <Input
-              label={t('pages.ssl.domain')}
-              placeholder="example.com"
-              containerClassName="pw-mono"
-              value={effectiveDomain}
-              hint={
-                form.siteId
-                  ? t('pages.ssl.domainAutofillHint')
-                  : t('pages.sslGlobal.domainHint')
-              }
-              onChange={(e) => setForm((f) => ({ ...f, domain: e.target.value }))}
-            />
+            {form.mode === 'acme' && (
+              <Input
+                label={t('pages.ssl.domain')}
+                placeholder="example.com"
+                containerClassName="pw-mono"
+                value={effectiveDomain}
+                hint={
+                  form.siteId
+                    ? t('pages.ssl.domainAutofillHint')
+                    : t('pages.sslGlobal.domainHint')
+                }
+                onChange={(e) => setForm((f) => ({ ...f, domain: e.target.value }))}
+              />
+            )}
           </div>
 
           {/* Site selection is optional: without it the certificate is stored

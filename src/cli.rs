@@ -75,6 +75,7 @@ pub enum WafredCommand {
         check: bool,
     },
     /// Replace this binary with a release from GitHub
+    #[command(visible_alias = "update")]
     Upgrade(UpgradeOpts),
 }
 
@@ -480,6 +481,10 @@ pub struct ResetPasswordOpts {
     /// New password; when omitted a random one is generated and printed
     #[arg(long)]
     pub password: Option<String>,
+    /// Also make this account the local break-glass administrator. Use this
+    /// when an OIDC-only policy has locked every console account out.
+    #[arg(long)]
+    pub break_glass: bool,
 }
 
 /// `mode` — the observation mode switch.
@@ -856,7 +861,10 @@ fn parse_agent_args(args: Vec<String>) -> AgentOpts {
     // build had no way to ask for its version or to update itself). They are
     // handled before the injected `agent`, which would otherwise turn them
     // into `agent version` and fail to parse.
-    if matches!(args.get(1).map(String::as_str), Some("version" | "upgrade")) {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("version" | "upgrade" | "update")
+    ) {
         let cli = WafredCli::parse_from(&args);
         let result = match cli.command {
             WafredCommand::Version { check } => {
@@ -1121,6 +1129,17 @@ mod tests {
         }
         assert!(!is_mode("reset-password"));
         assert!(!is_mode(""));
+    }
+
+    #[test]
+    fn agent_update_is_an_upgrade_alias() {
+        let cli =
+            WafredCli::try_parse_from(["wafred-agent", "update", "--check"])
+                .expect("update must parse as an alias of upgrade");
+        match cli.command {
+            WafredCommand::Upgrade(opts) => assert!(opts.check),
+            other => panic!("update parsed as {other:?}"),
+        }
     }
 
     #[test]

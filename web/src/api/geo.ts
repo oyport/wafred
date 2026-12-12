@@ -40,6 +40,7 @@ export function defaultGeoConfig(siteId: string): GeoConfig {
     mode: 'block_list',
     countries: [],
     blocked_asns: [],
+    exempt_ips: [],
     block_unknown: false,
     action: 'block',
     path: '',

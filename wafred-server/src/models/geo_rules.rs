@@ -16,6 +16,8 @@ pub struct Model {
     pub mode: String,
     pub countries: Vec<String>,
     pub blocked_asns: Vec<String>,
+    #[serde(default)]
+    pub exempt_ips: Vec<String>,
     pub block_unknown: bool,
     pub action: String,
     /// Empty = the whole site; otherwise geo restrictions only apply to

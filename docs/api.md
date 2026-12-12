@@ -429,6 +429,7 @@ it answers `429`.
 | `WAFRED_PASSKEY_RP_NAME` | `WAFred` | Relying party name shown by the browser |
 | `WAFRED_PASSKEY_RP_ID` | derived from `Host` | Relying party id (registrable domain) |
 | `WAFRED_PASSKEY_ORIGIN` | derived from `Host` | Exact origin the browser must report |
+| `WAFRED_PUBLIC_URL` | falls back to the passkey origin | Canonical public console origin, used to build OIDC callback URLs behind a proxy |
 | `WAFRED_PASSKEY_TRUST_FORWARDED_PROTO` | `false` | Honour `X-Forwarded-Proto` when deriving the origin |
 
 Deriving from `Host` assumes the console is reached directly. Behind a reverse
@@ -644,11 +645,24 @@ per-agent site scope. `forwarded_headers` replaces the outbound mode
 
 Reverse-proxy trust fields: set `trust_proxy_headers: true` when the site is
 behind a CDN/reverse proxy and `trusted_header` names the header the client IP
-is resolved from (`x-forwarded-for` default; `cf-connecting-ip`, `x-real-ip`,
-`true-client-ip`, `forwarded` accepted). `trust_last_hop: true` restricts the
-lookup to the right-most value. With trust enabled, IP block lists, rate
-limiting and logged client IPs derive from that header instead of the TCP
-peer.
+is resolved from. `x-forwarded-for` is the default; `cf-connecting-ip`,
+`x-real-ip` and `true-client-ip` are the presets the console offers, and any
+other header name a CDN sets (`cdn-src-ip`, …) is accepted too. The value is
+trimmed and lower-cased, must be a valid HTTP header name (RFC 7230 token
+characters, at most 64 characters) and an empty string resets it to
+`x-forwarded-for`. Three groups of names are refused with `400` because they
+cannot carry a client address: hop-by-hop/framing headers (`connection`,
+`keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`,
+`transfer-encoding`, `upgrade`, `host`, `content-length`, `expect`),
+credential headers (`authorization`, `cookie`, `set-cookie`), and the
+standardized `forwarded` header — its `for=` syntax is **not** parsed, so a
+site configured with it would resolve nothing; use `x-forwarded-for` instead.
+
+A custom (non-`x-forwarded-for`) header is read as a **single** value: a
+request carrying it twice falls back to the TCP peer. `trust_last_hop: true`
+therefore only affects `x-forwarded-for`, where it restricts the lookup to the
+right-most entry. With trust enabled, IP block lists, rate limiting and logged
+client IPs derive from that header instead of the TCP peer.
 
 Trust is **strict**: the direct TCP peer must fall inside `trusted_proxy_ranges`
 (a list of CIDRs, e.g. `173.245.48.0/20`) for the trusted header to be
@@ -1324,14 +1338,17 @@ Add a certificate (manual upload or ACME request).
 **Request (manual):**
 ```json
 {
-  "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n...",
-  "issuer": "Let's Encrypt",
-  "expires_at": "2025-12-31T23:59:59Z",
   "auto_renew": false
 }
 ```
+
+For PEM uploads, the server derives `domain` from the leaf's DNS Subject
+Alternative Names (SANs) and reads `issuer`, `not_before`, and `expires_at`
+from the same certificate. A PEM upload requires at least one DNS SAN.
+Values supplied for these fields alongside a PEM are ignored.
+The server clears ACME renewal and issuer settings when storing a manual PEM.
 
 **Request (ACME):**
 ```json
@@ -1386,6 +1403,10 @@ Get certificate details, `warnings` included.
 
 Update certificate. The response carries `warnings` recomputed against the
 post-update hostnames.
+
+Replacing the PEM refreshes its metadata. An update that supplies `issuer`,
+`not_before`, or `expires_at` requires a nonblank replacement PEM or returns
+`400`. Changing a manual upload's `domain` also requires a replacement PEM.
 
 ### DELETE /sites/{site_id}/certificates/{cert_id}
 
@@ -1447,12 +1468,11 @@ Restrictions on an unbound row:
 ### POST /certificates
 
 Upload a certificate **without** naming a site (administrators). The body is
-the manual-upload shape — `domain` and the PEM pair are mandatory; `site_id`
-is simply omitted:
+the manual-upload shape with the PEM pair. The server derives the domain list
+and metadata from the leaf.
 
 ```json
 {
-  "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n..."
 }
@@ -1462,9 +1482,7 @@ is simply omitted:
 empty `warnings` array (coverage is measured against a site's hostnames, and
 nothing is bound yet). Attach sites with
 [POST /certificates/{cert_id}/bindings](#post-certificatescert_idbindings).
-Updates work on an unbound row too (a wrong domain or a rotated PEM can be
-fixed before anything serves it); only the ACME wildcard guard is skipped,
-since there is no site hostname set to compare against.
+You can replace the PEM on an unbound row before a site serves it.
 
 ### POST /certificates/{cert_id}/bindings
 
@@ -2508,7 +2526,8 @@ Patch semantics: omitted fields keep their current value.
   "monitor_categories": ["sqli"],
   "monitor_stacks": ["java"],
   "monitor_managed_rules": ["930120"],
-  "body_stage_timeout_secs": 10
+  "body_stage_timeout_secs": 10,
+  "auto_ban": { "enabled": true, "window_secs": 60, "threshold": 5, "duration_secs": 300 }
 }
 ```
 
@@ -2566,6 +2585,21 @@ client hold a connection. Keeping it small is therefore the security-relevant
 direction — 30s is the ceiling because holding a body longer than that turns
 every slowloris-style client into a connection-exhaustion vector.
 
+#### `auto_ban`
+
+Optional site policy for automatic source-IP bans after WAF request blocks.
+Submit all four fields when updating it. `window_secs` accepts 1–600,
+`threshold` accepts 1–100, and `duration_secs` accepts 1–86400. Each agent
+counts final WAF block verdicts per site and source IP in a rolling window.
+The request that reaches the threshold creates a ban. Requests refused by
+an active ban do not extend it. The setting leaves request blocking, rate
+limiting and manual blocks independent.
+
+New sites start disabled with values `60`, `5`, and `300`. Upgrading an
+existing site preserves the historical one-hit, 600-second ban. Changing
+that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
+Disabling automatic bans clears the site's WAF-originated bans and counters.
+
 **Response (200)** — the same fields on `GET` and `PUT`:
 
 ```json
@@ -2578,6 +2612,7 @@ every slowloris-style client into a connection-exhaustion vector.
   "monitor_stacks": ["java"],
   "monitor_managed_rules": ["930120"],
   "body_stage_timeout_secs": 30,
+  "auto_ban": { "enabled": false, "window_secs": 60, "threshold": 5, "duration_secs": 300 },
   "created_at": "2025-01-01T00:00:00Z",
   "updated_at": "2025-01-01T00:00:00Z"
 }
@@ -2814,6 +2849,14 @@ Create a rule.
   "tags": ["sqli", "owasp-a03"]
 }
 ```
+
+To create a scoped exception, send `skip_rule_id` with the ID of a blocking
+custom rule on the same site or the stable ID of a blocking managed rule.
+Use `expression` for the match conditions, `action: "log"` and
+`mode: "monitor"`. Matching requests skip only the specified rule. Other
+rules and the engine's independent score and signature checks remain active.
+The exception uses the same edit, enable and delete endpoints as custom
+rules. Its target is immutable. This feature requires Agent 0.33.30 or newer.
 
 ### GET /sites/{site_id}/rules/{rule_id}
 
@@ -3529,10 +3572,11 @@ Rows are only as complete as the agent that produced them: `scheme`, `protocol`
 and the response fields come from agents on 0.15.0 or newer. Against an older
 agent those columns stay `null` and the console shows the request side only.
 
-`upstream_status` is the status the **origin** returned. When no origin was
-contacted — a WAF block or challenge, a cache hit, an edge error — it repeats
-the final `status_code` the client received, so new rows always carry a value;
-rows written before the field existed (or by older agents) are `null`.
+`status_code` is the response the client received. New access-log entries set
+`upstream_status` only when an upstream address and response status are
+available. A historical edge-generated entry can contain the client status in
+both fields. The console displays the upstream status only when an upstream
+address is present.
 
 ### GET /logs/access/{id}
 
@@ -3699,7 +3743,9 @@ Time-series request data.
 `p50_latency_ms` / `p90_latency_ms` / `p99_latency_ms`
 (`PERCENTILE_CONT` over the rows in the bucket). The latency chart plots the
 three percentiles because a mean hides the tail users actually feel; a bucket
-with no rows reports `0` for each.
+with no access logs reports `0` for each. `blocked` counts security events with
+action `block` in the same scope. HTTP client errors still count responses by
+status code. Buckets with only recorded blocks are included.
 
 ### GET /analytics/traffic
 
@@ -3755,14 +3801,15 @@ Top client IPs by request count.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `blocked_only` | boolean | `false` | `true` restricts the ranking to IPs with at least one blocked request (HTTP 403 or 429) and orders by `blocked DESC, requests DESC, client_ip ASC`. Absent or `false` keeps the historical "top client IPs" behavior: no filter, ordered by request count only. |
+| `blocked_only` | boolean | `false` | `true` ranks IPs with recorded block events by `blocked DESC, requests DESC, client_ip ASC`. Absent or `false` ranks IPs by access-log request count. |
 
 Accepted values for `blocked_only`: `true`, `false`, `1`, `0`, `yes`, `no`
-(any casing). Anything else is rejected with **400 `invalid_blocked_only`**
-rather than silently falling back to `false`, so a typo cannot quietly change
-the ranking. A present-but-empty value (`?blocked_only=`) is rejected too; omit
-the parameter for the default. `blocked_only=false` is byte-for-byte the statement the endpoint
-served before the parameter existed.
+(any casing). Other values, including an empty value, return **400
+`invalid_blocked_only`**.
+
+Both modes count security events with action `block` in the requested scope.
+Origin HTTP 403 and 429 responses contribute to the request count. Request
+counts and ASN come from access logs.
 
 **Response:** one row per client IP — `client_ip`, `country_code` (nullable),
 `requests`, `blocked`, `top_site_id` (nullable; the site the address last hit,
@@ -4605,9 +4652,9 @@ not be resolved is skipped.
 | `limit` | int | Maximum countries returned (default: 100, clamped to 1-250) |
 
 **Response (200):** the same shape as the per-site stats, sorted by requests
-descending (`blocked` is the number of requests the WAF refused in the same
-window — HTTP 403/429, the same definition `/analytics/top-ips` uses — which is
-what the globe's red threat bubbles are sized and shaded by). Rows:
+descending. In both endpoints, `blocked` counts security events with action
+`block` in the same site and time scope. This count sizes and shades the globe's
+red threat bubbles. Rows:
 ```json
 [
   {"country_code": "CN", "requests": 5210, "blocked": 610},
@@ -5561,8 +5608,8 @@ request.
 | `waf_enabled` | bool | Inspect API requests with the embedded WAF engine. |
 | `waf_mode` | string | `block` or `monitor`; monitor only records matches (they show up as `observed_waf`). |
 | `trust_proxy_headers` | bool | Use `trusted_header` for the access-log/WAF client IP when the TCP peer is in `trusted_proxy_ranges`. |
-| `trusted_header` | string | Lower-case forwarded header name, max 64 ASCII characters. Default `x-forwarded-for`. |
-| `trust_last_hop` | bool | Read the last header value (nearest proxy) instead of the first. |
+| `trusted_header` | string | Header name the client IP is read from — any valid HTTP header name (trimmed, lower-cased, max 64 ASCII characters), not only the presets. Default `x-forwarded-for`. |
+| `trust_last_hop` | bool | Read the last header value (nearest proxy) instead of the first; only meaningful for `x-forwarded-for`, which is the only multi-valued header read here. |
 | `trusted_proxy_ranges` | string[] | Addresses/CIDRs allowed to supply the forwarded header; empty trusts no peer. |
 | `force` | bool | Apply a change the lockout guard below would refuse. |
 
@@ -5636,6 +5683,131 @@ successful write pushes the new configuration to every agent immediately
 
 **Response (200):** the updated row (same shape as `GET`).
 
+## Console OIDC
+
+Console authentication has its own provider and policy surface, separate from
+site OIDC. All administration routes require the `admin` role.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET/PUT | `/console-auth/policy` | Read/update password, Passkey and OIDC switches |
+| GET/POST | `/console-auth/providers` | List/create console-only providers |
+| GET/PUT/DELETE | `/console-auth/providers/{id}` | Provider detail/update/delete |
+| GET/POST | `/console-auth/providers/{id}/role-mappings` | List/create claim-to-role rules |
+| PUT/DELETE | `/console-auth/providers/{id}/role-mappings/{mapping_id}` | Update/delete a rule |
+| GET | `/console-auth/users/{user_id}/identities` | Linked external identities |
+| DELETE | `/console-auth/users/{user_id}/identities/{identity_id}` | Unlink an identity |
+| POST | `/console-auth/users/{user_id}/link/{provider_id}` | Start an explicit link flow; returns `{url}` and sets the state cookie |
+
+Public login flow:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/auth/oidc/{provider_id}/start?next=/path` | Redirect to the IdP |
+| GET | `/auth/oidc/{provider_id}/callback` | IdP callback; redirects to the SPA with a one-time code |
+| POST | `/auth/oidc/exchange` | `{ "code": "..." }` → the normal token pair |
+
+`GET /auth/status` adds `password_enabled`, `oidc_enabled`, `oidc_only`,
+`break_glass_available` and `oidc_providers[]`. `client_secret` is always
+masked as `***` in provider responses. Console OIDC state is security state,
+not config-snapshot data: it is excluded from config versions/restore and must
+be covered by database backups.
+
+### GET /console-auth/policy
+
+Return the console login policy, break-glass administrator, enabled provider
+count and OIDC-only blockers. Administrators only.
+
+### PUT /console-auth/policy
+
+Update `password_enabled`, `passkey_enabled` and `oidc_enabled`. OIDC-only is
+refused unless an enabled break-glass administrator and an enabled OIDC
+administrator identity exist.
+
+### GET /console-auth/providers
+
+List console-only OIDC providers. `client_secret` is always masked as `***`.
+
+### POST /console-auth/providers
+
+Create a console-only provider. Auto-provisioning must be enabled after at least
+one role mapping exists.
+
+### GET /console-auth/providers/{}
+
+Return one provider, its callback URL and masked secret.
+
+### PUT /console-auth/providers/{}
+
+Update a provider. Send `"***"` to keep the stored secret, or an empty string to
+clear it.
+
+### DELETE /console-auth/providers/{}
+
+Delete a provider. Answers `409` while identities still reference it.
+
+### GET /console-auth/providers/{}/role-mappings
+
+List claim-to-role mappings in priority order.
+
+### POST /console-auth/providers/{}/role-mappings
+
+Create a role mapping (`eq`, `contains`, `in` or `exists`).
+
+### PUT /console-auth/providers/{}/role-mappings/{}
+
+Update a role mapping. Disabling the last enabled mapping of an
+auto-provisioning provider is refused.
+
+### DELETE /console-auth/providers/{}/role-mappings/{}
+
+Delete a role mapping. The same last-mapping guard applies.
+
+### GET /console-auth/users/{}/identities
+
+List the external identities linked to a console user.
+
+### DELETE /console-auth/users/{}/identities/{}
+
+Unlink an identity and revoke the user's existing sessions.
+
+### POST /console-auth/users/{}/link/{}
+
+Start an explicit OIDC link flow for a local user. Returns `{ "url": "..." }` and
+sets the short-lived state cookie.
+
+### GET /auth/oidc/{}/start
+
+Start console OIDC login. Redirects to the provider with state, nonce and PKCE.
+
+### GET /auth/oidc/{}/callback
+
+Provider callback. Validates the ID token and redirects to the SPA with a
+single-use exchange code.
+
+### POST /auth/oidc/exchange
+
+Exchange `{ "code": "..." }` for the normal dashboard token pair. Codes expire
+after 60 seconds and are single-use.
+
+`WAFRED_PUBLIC_URL` (or the legacy `WAFRED_PASSKEY_ORIGIN`) must name the
+canonical console origin; the callback URL is
+`{origin}/api/v1/auth/oidc/{provider_id}/callback`. Console OIDC provider
+issuers default to HTTPS and reject private/link-local hosts unless
+`allow_private_network` is explicitly enabled; `allow_insecure_http` is a
+development-only switch.
+
+### GET /settings/proxy
+
+Return the deployment-wide request-body cap for generated proxy locations
+(`client_max_body_size`, a size string such as `16MB`; `0` = unlimited).
+Administrators only.
+
+### PUT /settings/proxy
+
+Update `client_max_body_size`. The value is pushed to connected agents in the
+next rule bundle and applies to locations without their own cap.
+
 ### GET /settings/passkeys
 
 The effective passkey master switch. Administrators only.
@@ -5693,10 +5865,11 @@ control-plane-local (see the note at the top of [Settings](#settings)).
 }
 ```
 
-`trusted_header` is the forwarding header trusted for the client IP
-(`null` keeps the TCP peer address, which a proxy would mask);
-`trust_last_hop` reads the last header value (the one the closest proxy
-appended) instead of the first; `online_geo_url` is a geo API template in
+`trusted_header` is the forwarding header trusted for the client IP — any
+valid HTTP header name, trimmed and lower-cased on write (`null` keeps the TCP
+peer address, which a proxy would mask); `trust_last_hop` reads the last
+header value (the one the closest proxy appended) instead of the first, and
+only applies to `x-forwarded-for`; `online_geo_url` is a geo API template in
 which `{ip}` is replaced with the looked-up address (`countryCode` in the
 response is required, region/city optional); `geoip_local_enabled` prefers
 the uploaded mmdb (see below) over the online API.

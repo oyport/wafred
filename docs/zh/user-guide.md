@@ -23,7 +23,8 @@
   `{"acme_issuer": true}`），再为站点新建 ACME 证书（HTTP-01，勾选立即启用）。
   远程 agent 默认是消费节点；不标记则 ACME 材料会被规则包剥离，站点继续用自签
   叶证书兜底。
-- **上传** —— 在 **SSL → 新建证书** 上传 PEM/key 并启用。
+- **上传** —— 在 **SSL → 新建证书** 上传 PEM 证书链及匹配的私钥。叶证书放在
+  首位，且至少包含一条 DNS SAN。上传后，控制台展示服务端从叶证书读取的域名。
 
 在替换证书就绪前，自签叶证书会继续兜底（issue #132），HTTPS 不会中断。详见
 [SSL Certificate Management](../user-guide.md#ssl-certificate-management)。
@@ -58,7 +59,7 @@ WAF/缓存/路由规则、TLS 姿态与证书。
 名 SAN 证书）要服务多个站点的场景。证书落地为**未绑定**状态：没有属主站点、
 没有边缘节点在用，`status` 跟随自身有效期。之后：
 
-1. **上传** —— `POST /api/v1/certificates`，带 `domain`、`cert_pem` 与
+1. **上传** —— `POST /api/v1/certificates`，带 `cert_pem` 与
    `key_pem`（不带 `site_id`）。
 2. **逐个绑定站点** —— `POST /api/v1/certificates/{id}/bindings`，带
    `{"site_id": "…"}`。证书不覆盖站点主机名时绑定失败（`400`，列出未覆盖的
@@ -172,6 +173,38 @@ API 响应和备份中，并随配置发送给签发 agent。独立运行 Pingap
 
 ## Origin Pools & Routes（源站池与路由）
 
+### 反向代理信任（Reverse-Proxy Trust）
+
+站点位于 CDN 或反向代理（Cloudflare、nginx、负载均衡）之后时，TCP 对端是代理而非
+访客。在 Basic 页开启「反向代理信任」后，客户端 IP 从可信请求头解析：
+
+| 设置 | 说明 |
+|------|------|
+| 前端存在 CDN / 反向代理 | 开启基于请求头的客户端 IP 解析 |
+| 信任的请求头 | 承载客户端 IP 的请求头。默认 `X-Forwarded-For`；`CF-Connecting-IP`、`X-Real-IP`、`True-Client-IP` 为预设，**自定义…** 可填 CDN 实际设置的任意头（如 `cdn-src-ip`） |
+| 仅信任最近一跳 | 只取 `X-Forwarded-For` 最右侧的值，其余丢弃；对其他请求头不生效 |
+| 代理信任 IP 范围 | 允许设置可信头的直连地址/CIDR（或 IP 组）；留空表示完全不信任 |
+
+开启后，IP 拉黑、CC 防护、访问规则与日志中的客户端 IP 均取自该头。只有**所有**请求
+确实经过代理时才可开启，否则访客可自行伪造该头冒充 IP。
+
+**自定义信任头。** CDN 不使用四个预设之一（例如设置的是 `CDN-Src-IP`）时，选择
+**自定义…** 并填入头名：保存时去空格并转小写，必须是长度不超过 64 的合法 HTTP
+请求头名，且按**单值**读取——同一请求出现两次该头时回退为 TCP 对端地址。无法承载
+客户端 IP 的名称会以 `400` 拒绝：逐跳与分帧头（`connection`、`transfer-encoding`、
+`host`、`content-length` 等）、凭证类头（`authorization`、`cookie`、`set-cookie`）
+以及标准 `forwarded` 头。`forwarded` 被拒是因为数据面不解析其 `for=` 语法；请改用
+`X-Forwarded-For`（同样的信息、事实标准格式）。清空该字段（或关闭信任）会重置为
+`X-Forwarded-For`。
+
+**必须配置可信对端。** 只有直连 TCP 对端落在信任范围内时该头才被采信；其他连接一律
+使用自身地址、忽略该头。因此：
+
+- 范围要列出真正连到边缘的那一跳——Cloudflare 前端用内置 IP 组，内部负载均衡用其
+  所在子网。
+- 范围应尽量收窄。过宽的范围（`0.0.0.0/0`、整个云区域）会让其中任意主机伪造该头、
+  冒充访客 IP，IP 拉黑与 CC 防护随之失效。
+
 ### 出站代理头（Forwarded headers）
 
 「信任代理头」决定本代理**采信**什么；「代理头转发」决定源站**收到**什么，
@@ -238,6 +271,19 @@ agent 进程自身的 RSS，区别于整机内存；旧版 agent 不上报该字
 间隔即上一进程存活时间；**几分钟内多次启动通常意味着容器被循环杀死**，而一周前
 的一次启动只是正常发版。
 详见：[GET /system/nodes](../api.md#get-systemnodes)。
+
+## Console & Site Authentication（控制台认证与站点认证）
+
+认证按域拆分，旧 `/account` 页面会自动跳转：
+
+- **平台 → 管理认证**（管理员）：控制台账号、角色；后续的控制台 OIDC 与登录策略也归入此处。
+- **平台 → API 密钥**：每个账号自己的 API 凭据。
+- **安全资产 → 站点认证**（管理员）：受保护站点使用的身份源与访客账号。
+- 站点详情 **安全 → 访问限制 → 登录认证**：当前站点的 OIDC / 站点访客登录方式；原 `?tab=oidc` 链接仍可用。
+- 个人资料、密码与 Passkey 仍在右上角 **账户设置**。
+
+站点登录方式中的「本地账号」已明确为「站点访客账号」：访客在站点自己的登录页登录，不会进入控制台。
+详见英文 [Authentication & API Keys](../user-guide.md#authentication--api-keys)。
 
 ## Tunnel（内网服务免入站端口接入）
 
@@ -499,7 +545,22 @@ wafred-tunnel status [--config PATH]
 - 默认管理员口令必须在首次登录时修改；compose 与安装器不提供默认口令（安装器生成随机口令并只打印一次）。
 - `.env` 权限 `600`、不入版本库；优先使用 secret manager。详见 [deployment.md](./deployment.md)。
 
+### WAF 自动封禁
+
+在「站点 → 防护 → WAF」设置命中阈值、统计窗口和封禁时长。每个代理节点按站点
+和来源 IP 统计拦截，达到阈值后实施临时封禁。封禁期间收到的请求不会延长封禁。
+已有站点保留一次命中封禁 600 秒的策略，新站点默认关闭自动封禁。修改策略前请升级
+提供该站点服务的代理节点。
+
 ### 日志与敏感数据
+
+访问日志的响应状态是客户端收到的 HTTP 状态。记录包含上游地址及状态时，详情会展示
+「上游状态」。流量与威胁图表的拦截数按安全事件中的 `block` 统计。源站返回的
+403 或 429 可在访问日志的 HTTP 状态筛选中查看。
+
+对于能识别命中规则的 WAF 拦截事件，可在详情中使用「快速加白」。保存前核对关联规则
+名称与预填条件。条件命中的请求会跳过所选规则，其余 WAF 检测继续生效。保存后可在站点
+的自定义规则列表管理豁免。创建前请升级提供该站点服务的代理节点。
 
 访问日志会**原样**保存请求/响应头（含 `Authorization`、`Cookie`、`Set-Cookie`）与最多 8 KiB 的 body，
 默认保留 180 天。请把 PostgreSQL 与 Elasticsearch 视作凭据存储：限制读取、加密备份、按需缩短保留期，
@@ -518,6 +579,21 @@ MCP 的 `read` key 只能看到**其属主拥有的站点**；只有「key 带 `
 控制面审计条目）发送给 **Settings → AI assistant** 配置的第三方 provider。仅在该数据允许离开部署时启用，
 并审阅 provider 的保留与数据处理条款；`allow_write_tools` 默认关闭，非必要不要打开。
 详见英文 [AI Assistant](../user-guide.md#ai-assistant)。
+
+### 控制台 OIDC（管理员）
+
+**平台 → 管理认证 → OIDC 接入** 添加仅控制台使用的身份源，与“站点认证”的身份源完全隔离；控制台
+Client Secret 不会进入站点配置或 Agent 规则包。在 IdP 注册弹窗显示的回调地址，可先通过
+**控制台用户 → 编辑 → 绑定 OIDC 身份** 做显式绑定。
+
+开启“自动创建用户”前必须至少有一条启用的角色映射；仅当映射命中、邮箱已验证且本地无同邮箱账号时
+才创建用户，不会按邮箱自动关联。角色映射把 claim（如 `groups`）映射到
+`admin`/`auditor`/`viewer`，按优先级取第一条启用规则。ID Token 缺少某个 claim 时该条规则会被跳过；
+如果身份源不返回 `groups`，可用 `email` + `eq` 匹配指定邮箱并分配角色。已有同邮箱控制台账号必须显式绑定。
+
+**登录策略** 可分别开关密码、Passkey、OIDC。“仅 OIDC”要求存在本地紧急管理员和已启用的 OIDC
+管理员身份；紧急管理员仍可通过登录页的“紧急本地登录”入口使用本地密码；完全锁死时可用 `pingwaf user reset-password --break-glass` 恢复。控制台 OIDC 配置不进入
+config snapshot/restore，请使用数据库备份；反向代理后请设置 `WAFRED_PUBLIC_URL`。
 
 ### Passkey（WebAuthn）
 

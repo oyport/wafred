@@ -83,6 +83,34 @@ agent-only artifact back. The agent-only build has no
 > See [deployment.md → Edge Agent](deployment.md#edge-agent) for the CA and
 > `server_tls_name` setup.
 
+### Version and upgrade
+
+Both binaries answer `version` and `upgrade`; `update` is a short alias:
+
+```bash
+wafred-agent version
+wafred-agent version --check
+wafred-agent update --check
+wafred-agent update
+wafred-agent upgrade
+wafred upgrade --version 1.0.9 --no-restart
+```
+
+`update` is an alias of `upgrade`; both download
+`wafred-agent-linux-{amd64,arm64}.tar.gz` (or
+`wafred-linux-…` for the full binary) from the WAFred GitHub release, verifies the
+`.sha256` sidecar **before** extracting, asks the extracted binary for its
+version before replacing anything, keeps the current file as `<binary>.prev`,
+and stages the replacement next to the target so an interrupted upgrade leaves
+the old binary in place. It needs `curl` (the installer already requires it) and
+write access to the target directory — run it with `sudo` on a normal install.
+`--repo owner/name` points it at a fork or mirror; `--binary PATH` replaces a
+file other than the running one; `--no-restart` skips the systemd restart.
+
+This is the release-feed path: it installs the **agent-only** build for
+`wafred-agent`. The opt-in `agent.auto_upgrade` remains the fleet path — it
+follows the control plane build, which is the full binary.
+
 ## Global options
 
 `server` and `all-in-one` accept these options (the `agent` has its own set,

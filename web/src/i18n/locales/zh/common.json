@@ -140,7 +140,10 @@
       "globalPolicies": "全局策略"
     },
     "globalSecurityPolicy": "安全基线",
-    "globalDeliveryPolicy": "接入与缓存"
+    "globalDeliveryPolicy": "接入与缓存",
+    "adminAuth": "管理认证",
+    "siteAuth": "站点认证",
+    "apiKeys": "API 密钥"
   },
   "sidebar": {
     "collapse": "收起",
@@ -235,7 +238,15 @@
     "saveFailed": "保存失败",
     "rename": "重命名",
     "saved": "已保存",
-    "updated": "更新时间"
+    "updated": "更新时间",
+    "tls": {
+      "selfSigned": "自签名",
+      "trusted": "可信",
+      "pending": "申请中",
+      "failed": "申请失败",
+      "disabled": "未启用 HTTPS",
+      "expired": "已过期"
+    }
   },
   "status": {
     "active": "运行中",
@@ -395,7 +406,17 @@
     "welcomeBack": "欢迎回来",
     "featureMultiSite": "多站点防护",
     "featureEdge": "边缘部署节点",
-    "featureAnalytics": "实时分析"
+    "featureAnalytics": "实时分析",
+    "oidcDivider": "或",
+    "continueWith": "使用 {{provider}} 登录",
+    "noLoginMethods": "尚未启用任何登录方式，请联系管理员配置控制台认证。",
+    "emergencyLogin": "紧急本地登录",
+    "oidcCallbackTitle": "正在完成登录",
+    "oidcCallbackDescription": "正在完成身份提供方握手…",
+    "oidcCallbackFailed": "无法完成登录。",
+    "oidcCallbackFailedTitle": "登录失败",
+    "oidcCallbackMissingCode": "回调未包含授权码。",
+    "backToLogin": "返回登录"
   },
   "pages": {
     "origin": {
@@ -767,7 +788,24 @@
       "allowEnabledHint": "禁用放行规则会移除白名单豁免，后续拦截规则将重新生效。",
       "allowBlockConflictBadge": "组合无效",
       "blockWithAllowTitle": "存在 {{count}} 条放行规则，仍切换到拦截模式？",
-      "blockWithAllowDescription": "放行规则不会拦截。存量「放行 + 拦截模式」的组合规则将不再拦截。确定继续？"
+      "blockWithAllowDescription": "放行规则不会拦截。存量「放行 + 拦截模式」的组合规则将不再拦截。确定继续？",
+      "autoBan": {
+        "title": "WAF 自动封禁",
+        "hint": "每个节点按站点和来源 IP 统计实际被 WAF 拦截的请求。达到阈值才封禁来源 IP。关闭后 WAF 仍拦截违规请求，并清除本策略的现有封禁。",
+        "window_secs": "计数窗口（秒）",
+        "threshold": "拦截次数阈值",
+        "duration_secs": "封禁时长（秒）"
+      },
+      "ruleException": "规则豁免",
+      "relatedRule": "关联规则",
+      "relatedRuleUnavailable": "规则已删除或不可用",
+      "viewRelatedRule": "查看规则",
+      "ruleExceptionEffect": "匹配下方条件的请求只跳过这条规则，其余 WAF 防护继续生效。",
+      "ruleExceptionConditions": "匹配条件",
+      "ruleExceptionEnabled": "启用此豁免",
+      "editRuleException": "编辑规则豁免",
+      "createRuleException": "创建豁免",
+      "ruleExceptionIncomplete": "请填写每一个匹配条件，或明确删除不需要的条件。"
     },
     "rateLimiting": {
       "countingMode": "计数方式",
@@ -1821,7 +1859,14 @@
       "flushHint": "通知所有 agent 立即推送缓冲中的日志。仅同步已进入 agent 缓冲的日志——通道满时丢弃的日志无法恢复。",
       "flushDone": "已通知 {{delivered}} 个 agent，{{offline}} 个离线",
       "flushDoneHint": "缓冲中的日志正在上传。",
-      "flushFailed": "通知 agent 失败"
+      "flushFailed": "通知 agent 失败",
+      "quickAllow": {
+        "title": "快速加白",
+        "noTarget": "此事件未记录可关联的拦截规则",
+        "scope": "核对关联规则和匹配条件后，在 {{host}} 所属站点创建豁免。",
+        "name": "事件 #{{id}} 规则豁免",
+        "source": "来源安全事件 #{{id}}"
+      }
     },
     "agents": {
       "title": "节点",
@@ -2078,7 +2123,8 @@
       "settingsHeartbeat": "连接器心跳间隔（秒）",
       "settingsHeartbeatHint": "连接器向控制面上报状态的时间间隔。",
       "settingsTokenTtl": "边缘会话令牌有效期（秒）",
-      "settingsTokenTtlHint": "边缘节点接受会话令牌的最长时长；缩短此值可限制断网节点继续接受已吊销隧道的时间。"
+      "settingsTokenTtlHint": "边缘节点接受会话令牌的最长时长；缩短此值可限制断网节点继续接受已吊销隧道的时间。",
+      "title": "隧道"
     },
     "notifications": {
       "title": "通知",
@@ -2318,7 +2364,8 @@
       "authScope": "认证范围",
       "authScopeHint": "仅路径规则触发要求登录方式为“仅身份提供方”。",
       "authScope_site": "全站",
-      "authScope_path": "仅路径规则触发"
+      "authScope_path": "仅路径规则触发",
+      "manageProviders": "管理身份源"
     },
     "account": {
       "title": "API 密钥与用户",
@@ -2729,7 +2776,13 @@
       "pqPrefer": "优先（默认）",
       "pqRequire": "仅后量子",
       "pqOff": "关闭",
-      "tlsPqSaved": "后量子 TLS 默认值已更新"
+      "tlsPqSaved": "后量子 TLS 默认值已更新",
+      "proxyBody": "请求体大小限制",
+      "proxyBodyDescription": "生成的代理规则未单独设置上限时，允许接收的最大请求体。",
+      "proxyBodySize": "最大请求体",
+      "proxyBodyHint": "支持 16MB、1GiB 等写法；0 表示不限制。",
+      "proxyBodyScopeHint": "作用于所有未单独设置请求体上限的站点。保存后立即推送到在线 agent；默认值为 16MB。",
+      "proxyBodySaved": "请求体大小限制已保存"
     },
     "geo": {
       "title": "地域限制",
@@ -2750,6 +2803,8 @@
       "noCountriesFound": "没有匹配的国家/地区。",
       "blockedAsns": "阻止的 ASN",
       "blockedAsnsHint": "阻止整个自治系统。",
+      "exemptIps": "例外 IP（白名单）",
+      "exemptIpsHint": "每行或以逗号分隔输入 IP 或 CIDR。这些客户端不受本站点的国家和 ASN 限制，其他防护规则仍然生效。",
       "asn": "ASN",
       "noAsns": "暂无阻止的 ASN",
       "invalidAsn": "请输入有效的 ASN 编号。",
@@ -2880,7 +2935,21 @@
       "usageUnavailable": "无法确认证书使用情况，请先到站点 SSL 页检查。",
       "issuerAgent": "签发 Agent",
       "issuerAgentHint": "仅该 Agent 会收到 DNS 凭据并发起订单。留空则按各 Agent 范围处理。",
-      "issuerAgentAuto": "自动（按 Agent）"
+      "issuerAgentAuto": "自动（按 Agent）",
+      "dnsProviderNone": "请选择服务商",
+      "acmeReadiness": "就绪检查",
+      "checkSiteSelected": "站点已选择",
+      "checkEmail": "邮箱已填写",
+      "checkIssuer": "有可用的签发节点",
+      "checkNoIssuer": "没有可用的签发节点——该订单无法执行。",
+      "checkHttp01": "HTTP-01：CA 会访问 http://{{domain}}/…，域名需解析到服务该站点的节点，且 80 端口可达。",
+      "checkDns01": "DNS-01：需要 DNS 服务商凭据；泛域名必须使用 DNS-01。",
+      "submitAnyway": "仍然提交（订单会等待签发节点）",
+      "acmeEmailRequired": "ACME 申请需要填写邮箱。",
+      "pendingFallback": "签发完成前，站点继续使用自签名证书（浏览器会告警）。",
+      "pendingNoIssuer": "等待签发节点执行",
+      "specifyIssuer": "指定签发者",
+      "checkIssuerUnknown": "无法读取签发节点状态。"
     },
     "blockedIps": {
       "title": "IP 黑名单",
@@ -3402,7 +3471,18 @@
         "headerXff": "X-Forwarded-For（默认）",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP（Cloudflare）",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "自定义…",
+        "headerCustomLabel": "自定义请求头名称",
+        "headerCustomHint": "填写 CDN 实际设置的任意请求头名，例如 cdn-src-ip。保存时自动去空格并转小写；数据面按单值读取该头。",
+        "lastHopXffOnly": "仅对 X-Forwarded-For 生效：自定义头按单值读取，出现重复头时回退为连接地址。",
+        "headerErrors": {
+          "empty": "请填写 CDN 用于携带客户端 IP 的请求头名称",
+          "tooLong": "请求头名称最多 64 个字符",
+          "invalidChars": "请求头名称只能包含字母、数字与 !#$%&'*+-.^_`|~",
+          "denied": "该请求头不能用于解析客户端 IP：它属于逐跳、分帧或凭证类请求头",
+          "forwarded": "标准 Forwarded 头不被解析——请改用 X-Forwarded-For"
+        }
       },
       "downstreamTimeout": {
         "title": "下游超时",
@@ -3586,6 +3666,97 @@
       "deleteFailed": "删除路径限制失败",
       "deleteTitle": "删除路径限制？",
       "deleteDescription": "将删除“{{name}}”，匹配请求不再执行此规则。"
+    },
+    "adminAuth": {
+      "title": "管理认证",
+      "description": "管理控制台账号及可登录该控制台的身份。"
+    },
+    "siteAuth": {
+      "title": "站点认证",
+      "description": "受保护站点使用的身份源与访客账号。",
+      "quickNav": "快速导航"
+    },
+    "apiKeys": {
+      "title": "API 密钥",
+      "description": "管理 Agent 与集成使用的 API 凭据。"
+    },
+    "consoleAuth": {
+      "tabUsers": "控制台用户",
+      "tabProviders": "OIDC 接入",
+      "tabPolicy": "登录策略",
+      "policyTitle": "登录策略",
+      "policyHint": "选择允许登录控制台的方式，至少保留一种。",
+      "password": "密码",
+      "passwordHint": "本地邮箱 + 密码登录。",
+      "passkey": "Passkey",
+      "passkeyHint": "WebAuthn Passkey 登录与注册。",
+      "oidc": "OIDC",
+      "oidcHint": "仅控制台使用的 OpenID Connect 身份源。",
+      "oidcOnly": "仅 OIDC",
+      "oidcOnlyHint": "关闭本地方式，仅允许 OIDC 与紧急本地管理员登录。",
+      "save": "保存策略",
+      "saved": "登录策略已保存",
+      "cannotEnable": "暂时无法启用仅 OIDC",
+      "blockers": "请先解决：",
+      "breakGlass": "紧急管理员",
+      "noBreakGlass": "未指定",
+      "oidcAdmins": "OIDC 管理员",
+      "enabledProviders": "已启用身份源",
+      "providersTitle": "控制台 OIDC 身份源",
+      "providersHint": "仅控制台使用的身份源。站点身份源在“站点认证”中单独管理。",
+      "addProvider": "添加身份源",
+      "editProvider": "编辑身份源",
+      "name": "名称",
+      "issuer": "Issuer 地址",
+      "clientId": "Client ID",
+      "secret": "Client Secret",
+      "secretStored": "已保存密钥；留空表示保持。",
+      "scopes": "Scopes",
+      "callback": "回调地址",
+      "enabled": "启用",
+      "autoProvision": "自动创建用户",
+      "autoProvisionHint": "当启用的角色映射命中且 ID Token 包含已验证邮箱时自动创建控制台用户；不会按邮箱自动关联已有账号。",
+      "mappingHint": "映射可以使用任意 ID Token 字段。`groups` 只是其中一种；身份源不返回它时，可用 `email` + `eq` 匹配指定邮箱并分配角色。缺少该字段的规则会被跳过；自动建号仍要求 `email_verified=true`，且同邮箱不能已有控制台账号。",
+      "useEmailMapping": "使用邮箱映射",
+      "allowPrivate": "允许内网地址",
+      "allowPrivateHint": "内网 IdP 需要开启；链路本地/metadata 地址仍会拒绝。",
+      "allowInsecure": "允许 HTTP",
+      "allowInsecureHint": "仅开发环境；需同时允许内网。",
+      "roleMappings": "角色映射",
+      "addMapping": "添加映射",
+      "claim": "Claim",
+      "operator": "操作符",
+      "value": "值",
+      "role": "角色",
+      "priority": "优先级",
+      "mappingSaved": "角色映射已保存",
+      "mappingDeleted": "角色映射已删除",
+      "providerSaved": "身份源已保存",
+      "providerCreated": "身份源已创建",
+      "providerDeleted": "身份源已删除",
+      "deleteProvider": "删除身份源",
+      "deleteProviderConfirm": "删除该身份源？需先解绑所有身份。",
+      "noProviders": "暂无控制台 OIDC 身份源",
+      "noProvidersHint": "添加一个，让管理员通过身份提供方登录。",
+      "noMappings": "暂无角色映射",
+      "noMappingsHint": "自动创建用户至少需要一条启用的映射。",
+      "required": "必填",
+      "invalidOperator": "操作符无效",
+      "invalidRole": "角色无效",
+      "linkIdentity": "绑定 OIDC 身份",
+      "unlink": "解绑",
+      "identities": "OIDC 身份",
+      "noIdentities": "暂无绑定身份",
+      "linked": "身份已绑定",
+      "unlinked": "身份已解绑",
+      "linkProvider": "选择身份源",
+      "breakGlassBadge": "紧急",
+      "oidcBadge": "OIDC",
+      "localBadge": "本地",
+      "makeBreakGlass": "设为紧急管理员",
+      "clearBreakGlass": "取消紧急管理员",
+      "breakGlassHint": "只能指定一个本地管理员作为紧急账号，它不受“仅 OIDC”策略限制。",
+      "autoProvisionCreateHint": "请先保存身份源并添加角色映射，再开启自动创建用户。"
     }
   },
   "challengeLevels": {
@@ -3780,7 +3951,7 @@
       "blockedAsns": "封禁 ASN 列表",
       "blockedAsnsHint": "每行或逗号分隔，支持 AS13335 或 13335 格式。",
       "exemptIps": "例外 IP（白名单）",
-      "exemptIpsHint": "每行一个 IP 或 CIDR。这些客户端不受国家和 ASN 限制（如自有服务器、办公出口、监控探针）。对继承本策略的站点生效；自定义地域设置的站点可改用 IP 放行规则。"
+      "exemptIpsHint": "每行一个 IP 或 CIDR。这些客户端不受国家和 ASN 限制（如自有服务器、办公出口、监控探针）。对继承本策略的站点生效；站点也可在自定义地域策略中单独设置。"
     },
     "proxyTrust": {
       "description": "为部署在 CDN 或前置反向代理后的所有跟随站点统一配置真实客户端 IP 提取方式。"

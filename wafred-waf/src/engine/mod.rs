@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use wafred_profiler::{record_method, track_memory, Method, Module};
 
 use crate::normalize::ValueSource;
-use crate::normalize::{normalize_request, NormalizedRequest};
-use crate::rules::expression::{evaluate, EvalContext};
+use crate::normalize::{normalize_request_with_host, NormalizedRequest};
+use crate::rules::expression::{evaluate, EvalContext, Expression};
 use crate::rules::managed::{default_managed_rules, managed_rule_category};
 use crate::rules::signatures::{
     ci_backtick_interleaved, ci_chr_chain, crlf_header_injection_shaped,
@@ -236,6 +236,8 @@ pub struct WafEngineConfig {
     /// unlike managed rules, a custom rule's id never starts with
     /// `WAFRED-`, so membership here is the only downgrade source.
     pub monitor_custom_rules: std::collections::HashSet<String>,
+    /// Request predicates that skip evaluation of one Stage-2 rule.
+    pub rule_exceptions: HashMap<String, Vec<Expression>>,
     /// Soft wall-clock ceiling for one inspection.
     ///
     /// Deep detection stops if it is exceeded and the verdict carries
@@ -275,6 +277,7 @@ impl Default for WafEngineConfig {
             monitor_managed_rules: std::collections::HashSet::new(),
             disabled_managed_rules: std::collections::HashSet::new(),
             monitor_custom_rules: std::collections::HashSet::new(),
+            rule_exceptions: HashMap::new(),
             inspection_deadline: DEFAULT_INSPECTION_DEADLINE,
         }
     }
@@ -289,6 +292,10 @@ pub struct RequestData {
     pub query: String,
     /// Header pairs in wire order; names will be lower-cased internally.
     pub headers: Vec<(String, String)>,
+    /// Effective request host, resolved by the site router (URI authority
+    /// first, then the `Host` header). HTTP/2 keeps the authority in the URI
+    /// rather than in the header list, so the WAF must receive this separately.
+    pub host: String,
     pub body: Option<bytes::Bytes>,
     pub client_ip: String,
     /// Optional GeoIP country code (ISO-3166 alpha-2).
@@ -306,6 +313,7 @@ impl RequestData {
             path: path.into(),
             query: String::new(),
             headers: Vec::new(),
+            host: String::new(),
             body: None,
             client_ip: String::new(),
             country_code: None,
@@ -508,6 +516,7 @@ pub struct WafEngine {
     monitor_stacks: StackSet,
     monitor_managed_rules: std::collections::HashSet<String>,
     monitor_custom_rules: std::collections::HashSet<String>,
+    rule_exceptions: HashMap<String, Vec<Expression>>,
     inspection_deadline: Duration,
     /// Categories covered by a managed rule on the per-rule monitor switch.
     ///
@@ -610,6 +619,7 @@ impl WafEngine {
             monitor_stacks: config.monitor_stacks,
             monitor_managed_rules: config.monitor_managed_rules.clone(),
             monitor_custom_rules: config.monitor_custom_rules.clone(),
+            rule_exceptions: config.rule_exceptions.clone(),
             inspection_deadline: config.inspection_deadline,
             fast_path_monitored,
         }
@@ -805,7 +815,7 @@ impl WafEngine {
         }
 
         let normalize_started = Instant::now();
-        let normalized = normalize_request(
+        let normalized = normalize_request_with_host(
             &request.method,
             &request.path,
             &request.query,
@@ -813,6 +823,7 @@ impl WafEngine {
             request.body.as_deref(),
             self.max_decode_layers,
             self.level.is_strict(),
+            (!request.host.is_empty()).then_some(request.host.as_str()),
         );
         record_method(
             Method::WafNormalize,
@@ -1667,7 +1678,14 @@ impl WafEngine {
             // Managed rules see the blocking-only score snapshot; custom
             // rules see the full aggregate.
             let rule_ctx = if is_managed { &block_ctx } else { &ctx };
-            if !evaluate(&rule.expression, rule_ctx) {
+            if !evaluate(&rule.expression, rule_ctx)
+                || (rule.action == RuleAction::Block
+                    && self.rule_exceptions.get(rule.id.as_ref()).is_some_and(
+                        |scopes| {
+                            scopes.iter().any(|scope| evaluate(scope, rule_ctx))
+                        },
+                    ))
+            {
                 continue;
             }
             let rule_monitored = self.rule_monitored(rule);
@@ -1979,7 +1997,7 @@ impl WafEngine {
         &self,
         request: &'a RequestData,
     ) -> NormalizedRequest<'a> {
-        normalize_request(
+        normalize_request_with_host(
             &request.method,
             &request.path,
             &request.query,
@@ -1987,6 +2005,7 @@ impl WafEngine {
             request.body.as_deref(),
             self.max_decode_layers,
             self.level.is_strict(),
+            (!request.host.is_empty()).then_some(request.host.as_str()),
         )
     }
 }
@@ -1994,6 +2013,7 @@ impl WafEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::normalize::normalize_request;
 
     fn engine() -> WafEngine {
         // No wall-clock deadline in unit tests: the production default is a
@@ -2014,6 +2034,7 @@ mod tests {
                 ("User-Agent".into(), "Mozilla/5.0".into()),
                 ("Host".into(), "example.com".into()),
             ],
+            host: "example.com".into(),
             body: None,
             client_ip: "203.0.113.10".into(),
             country_code: Some("US".into()),
@@ -2748,6 +2769,77 @@ mod tests {
     }
 
     #[test]
+    fn rule_exception_only_skips_the_target_for_matching_requests() {
+        use crate::rules::expression::parse_expression;
+        let rule = |id, expression| {
+            CompiledRule::compile(
+                id,
+                id,
+                expression,
+                RuleAction::Block,
+                3,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let engine = WafEngine::new(&WafEngineConfig {
+            rules: vec![
+                rule("target", r#"http.request.uri.path starts_with "/sample""#),
+                rule("other", r#"http.request.uri.query eq "mode=other""#),
+            ],
+            rule_exceptions: HashMap::from([(
+                "target".to_string(),
+                vec![parse_expression(
+                    r#"http.request.uri.path eq "/sample" and http.request.method eq "GET""#,
+                ).unwrap()],
+            )]),
+            enable_managed_rules: false,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            engine.inspect(&req("GET", "/sample", "")).action,
+            WafAction::Pass
+        );
+        assert_eq!(
+            engine
+                .inspect(&req("POST", "/sample", ""))
+                .enforced_rule_id
+                .as_deref(),
+            Some("target"),
+        );
+        assert_eq!(
+            engine
+                .inspect(&req("GET", "/sample", "mode=other"))
+                .enforced_rule_id
+                .as_deref(),
+            Some("other"),
+        );
+    }
+
+    #[test]
+    fn rule_exception_can_target_a_managed_rule() {
+        use crate::rules::expression::parse_expression;
+        let engine = WafEngine::new(&WafEngineConfig {
+            enable_managed_rules: true,
+            rule_exceptions: HashMap::from([(
+                "WAFRED-1010".to_string(),
+                vec![parse_expression(r#"http.request.uri.path eq "/sample""#)
+                    .unwrap()],
+            )]),
+            ..Default::default()
+        });
+        let mut request = req("GET", "/sample", "");
+        request.headers[0].1 = "sqlmap".into();
+        assert_eq!(engine.inspect(&request).action, WafAction::Pass);
+        request.path = "/other".into();
+        assert_eq!(
+            engine.inspect(&request).enforced_rule_id.as_deref(),
+            Some("WAFRED-1010"),
+        );
+    }
+
+    #[test]
     fn custom_rule_monitor_mode_downgrades_block() {
         let custom = CompiledRule::compile(
             "BLOCK-SECRET",
@@ -2836,6 +2928,44 @@ mod tests {
         e.update_rules(vec![custom]);
         // Managed rules preserved, plus one custom.
         assert_eq!(e.rule_count(), initial + 1);
+    }
+
+    #[test]
+    fn http2_authority_only_host_reaches_waf_rules() {
+        // HTTP/2 carries the host in the URI authority, not in the ordinary
+        // header list. The site router resolves it; the WAF must use that
+        // effective host instead of only scanning headers.
+        let custom = CompiledRule::compile(
+            "SSRF-EXEMPT",
+            "exempt subscription endpoint",
+            r#"http.host eq "api.example.com" and http.request.method eq "GET" and http.request.uri.path eq "/v1/subscribe""#,
+            RuleAction::Block,
+            1,
+            vec![],
+        )
+        .unwrap();
+        let e = WafEngine::new(&WafEngineConfig {
+            rules: vec![custom],
+            ..Default::default()
+        });
+
+        let mut r = req("GET", "/v1/subscribe", "");
+        r.host = "api.example.com".into();
+        r.headers.clear();
+        r.protocol = "HTTP/2.0".into();
+        let v = e.inspect(&r);
+        assert!(
+            matches!(v.action, WafAction::Block),
+            "authority-only host did not match: {v:?}"
+        );
+
+        let mut wrong_path = r.clone();
+        wrong_path.path = "/v1/other".into();
+        assert_eq!(e.inspect(&wrong_path).action, WafAction::Pass);
+
+        let mut wrong_method = r.clone();
+        wrong_method.method = "POST".into();
+        assert_eq!(e.inspect(&wrong_method).action, WafAction::Pass);
     }
 
     #[test]
@@ -4768,5 +4898,25 @@ mod tests {
         });
         let v = with_java.inspect(&req("GET", "/", ""));
         assert!(v.matched_rules.contains(&"JAVA-ONLY".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod cve_tests {
+    use super::*;
+
+    #[test]
+    fn nemesiis_request_is_blocked_by_default() {
+        let path = r#"/(X(A))/:%E2%80%9D,1)%E2%80%A8%23If%20P=0%E2%80%A8End%20Sub%E2%80%A8Shared%20Sub%20New%E2%80%A8Dim%20r=HttpContext.Current.Response%E2%80%A8r.Headers(%E2%80%9CX-Marker%E2%80%9D)=%E2%80%9Cmarker%E2%80%9D%E2%80%A8r.End%E2%80%A8End%20Sub%E2%80%A8Sub%20R(__ctrl)%E2%80%A8%23Const%20P=1%E2%80%A8%23EndIf%E2%80%A8'/.../.../.../.../.../.../.../.../Windows/WinSxS/x86_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4.0.15920.100_none_e62aa92153a1f37b/default.aspx/ssssssssssssssssssssssssssssssssssssssssss/..?\..\..\..\..\..\..\..\..\..\..\..\..\..\..?x"#;
+        let e = WafEngine::new(&WafEngineConfig::default());
+        let mut r = RequestData::new("GET", path);
+        r.query = "x".into();
+        r.headers.push(("Host".into(), "iis.example.com".into()));
+        let v = e.inspect(&r);
+        assert_eq!(
+            v.action,
+            WafAction::Block,
+            "NemesIIS request was not blocked: {v:?}"
+        );
     }
 }
