@@ -8,6 +8,7 @@ use axum::Router;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
+use wafred_proto::WafAutoBan;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
@@ -16,6 +17,13 @@ use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::waf_settings;
+
+pub(crate) fn read_auto_ban(value: &serde_json::Value) -> WafAutoBan {
+    serde_json::from_value::<WafAutoBan>(value.clone())
+        .ok()
+        .filter(WafAutoBan::is_valid)
+        .unwrap_or(WafAutoBan::RECOMMENDED)
+}
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
 /// with `CategorySet::parse_name` in `wafred-waf`.
@@ -96,6 +104,8 @@ pub struct UpdateWafSettingsRequest {
     /// per-site custom settings.
     #[serde(default)]
     pub inherit_global: Option<bool>,
+    #[serde(default)]
+    pub auto_ban: Option<WafAutoBan>,
 }
 
 /// Dashboard-facing view of a `waf_settings` row.
@@ -118,6 +128,7 @@ pub struct WafSettingsResponse {
     /// it (1-30). Defaults to 30.
     pub body_stage_timeout_secs: i32,
     pub inherit_global: bool,
+    pub auto_ban: WafAutoBan,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -125,6 +136,7 @@ pub struct WafSettingsResponse {
 impl From<waf_settings::Model> for WafSettingsResponse {
     fn from(row: waf_settings::Model) -> Self {
         Self {
+            auto_ban: read_auto_ban(&row.auto_ban),
             waf_enabled: row.waf_enabled,
             mode: row.mode,
             paranoia_level: row.paranoia_level,
@@ -284,6 +296,20 @@ async fn update_waf_settings(
         // stored value is always inside the 1..=30 window the data plane runs.
         active.body_stage_timeout_secs =
             Set(validate_body_stage_timeout_secs(secs)?);
+    }
+    if let Some(policy) = payload.auto_ban {
+        if !policy.is_valid() {
+            return Err(ApiError::BadRequest(
+                "auto_ban requires window_secs 1–600, threshold 1–100, and duration_secs 1–86400".into(),
+            ));
+        }
+        crate::api::capabilities::ensure_scope_supported(
+            &state.db,
+            id,
+            &crate::api::capabilities::auto_ban_requirements(&policy),
+        )
+        .await?;
+        active.auto_ban = Set(serde_json::json!(policy));
     }
     // An update whose every field stays unchanged is silently dropped by
     // SeaORM; touching updated_at guarantees the row round-trips.
@@ -612,6 +638,7 @@ async fn find_or_create(
         monitor_managed_rules: Set(Vec::new()),
         body_stage_timeout_secs: Set(DEFAULT_BODY_STAGE_TIMEOUT_SECS),
         inherit_global: Set(false),
+        auto_ban: Set(serde_json::json!(WafAutoBan::RECOMMENDED)),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -705,6 +732,7 @@ mod tests {
             monitor_managed_rules: Vec::new(),
             body_stage_timeout_secs: secs,
             inherit_global: false,
+            auto_ban: serde_json::json!(WafAutoBan::RECOMMENDED),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

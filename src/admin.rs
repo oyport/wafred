@@ -208,6 +208,8 @@ async fn add_admin(opts: AddAdminOpts) -> anyhow::Result<()> {
         id: Set(Uuid::new_v4()),
         email: Set(email),
         password_hash: Set(password_hash),
+        auth_source: Set(wafred_server::models::auth_source::LOCAL.to_string()),
+        break_glass: Set(false),
         name: Set(Some(
             opts.name
                 .clone()
@@ -254,9 +256,17 @@ async fn reset_password(opts: ResetPasswordOpts) -> anyhow::Result<()> {
     // left a leaked session working until its own expiry, which defeats the
     // point of resetting a compromised password from the CLI.
     let next_token_version = row.token_version + 1;
+    let break_glass = opts.break_glass;
     let mut active: user::ActiveModel = row.into();
     active.password_hash = Set(password_hash);
     active.token_version = Set(next_token_version);
+    if break_glass {
+        active.auth_source =
+            Set(wafred_server::models::auth_source::LOCAL.to_string());
+        active.break_glass = Set(true);
+        active.disabled = Set(false);
+        active.role = Set(role::ADMIN.to_string());
+    }
     active.updated_at = Set(Utc::now());
     let row = active
         .update(&db)

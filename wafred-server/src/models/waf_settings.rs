@@ -40,6 +40,7 @@ pub struct Model {
     pub body_stage_timeout_secs: i32,
     /// When true, WAF posture inherits from `global_policy_defaults`.
     pub inherit_global: bool,
+    pub auto_ban: Json,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

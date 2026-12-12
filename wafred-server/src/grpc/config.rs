@@ -1249,6 +1249,14 @@ fn waf_config_to_proto(
     let enabled = waf_enabled;
 
     WafConfig {
+        auto_ban: Some(
+            settings
+                .map(|row| {
+                    crate::api::waf_settings::read_auto_ban(&row.auto_ban)
+                })
+                .unwrap_or(wafred_proto::WafAutoBan::RECOMMENDED),
+        ),
+        rule_exceptions: Vec::new(),
         enabled,
         mode,
         // Detection sensitivity is a site-level setting; it is deliberately
@@ -1943,6 +1951,10 @@ pub async fn build_rule_bundle_with_groups(
             mode: setting.mode,
             value: setting.value,
         });
+    // Deployment-wide request-body cap. A read failure leaves the field
+    // unset, which makes the data plane keep its historical 16 MB default.
+    let client_max_body_size =
+        crate::api::proxy_settings::load_bytes(db).await.ok();
     let log_settings =
         crate::api::log_retention::load(db)
             .await
@@ -1977,11 +1989,35 @@ pub async fn build_rule_bundle_with_groups(
         .iter()
         .filter(|rule| {
             rule.managed_rule_id.is_none()
+                && rule.skip_rule_id.is_none()
                 && rule
                     .group_id
                     .is_none_or(|group_id| enabled_groups.contains(&group_id))
         })
         .map(rule_to_proto)
+        .collect();
+
+    let mut waf = waf_config_to_proto(
+        &custom_rules,
+        &managed_rules,
+        &groups,
+        waf_settings.as_ref(),
+    );
+    waf.rule_exceptions = rules_rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row.action == action::LOG
+                && row.mode == mode::MONITOR
+                && row.managed_rule_id.is_none()
+                && row.group_id.is_none_or(|id| enabled_groups.contains(&id))
+        })
+        .filter_map(|row| {
+            Some(wafred_proto::WafRuleException {
+                target_rule_id: row.skip_rule_id.clone()?,
+                expression: row.expression.clone(),
+            })
+        })
         .collect();
 
     // The complete tunnel policy rides in every bundle (like `site_policies`),
@@ -1995,12 +2031,7 @@ pub async fn build_rule_bundle_with_groups(
         // Filled in below, once every other field is final.
         config_hash: String::new(),
         updated_at: to_timestamp(site_row.updated_at),
-        waf: Some(waf_config_to_proto(
-            &custom_rules,
-            &managed_rules,
-            &groups,
-            waf_settings.as_ref(),
-        )),
+        waf: Some(waf),
         rate_limit_rules: rate_limits.iter().map(rate_limit_to_proto).collect(),
         ip_groups: if compact {
             Vec::new()
@@ -2067,6 +2098,7 @@ pub async fn build_rule_bundle_with_groups(
         tunnels,
         tunnel_settings: Some(tunnel_settings),
         server_header,
+        client_max_body_size,
     };
 
     bundle.config_hash = fingerprint(&bundle);
@@ -2823,6 +2855,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -2882,6 +2915,7 @@ mod tests {
         // permanently empty.
         let seed = rule::Model {
             managed_rule_id: Some("WAFRED-1002".into()),
+            skip_rule_id: None,
             name: "SQL 注入检测".into(),
             expression: "cf.waf.score.sqli ge 40".into(),
             tags: vec!["sqli".into()],
@@ -2917,6 +2951,7 @@ mod tests {
     fn a_monitor_seed_forwards_the_managed_downgrade() {
         let mut seed = rule::Model {
             managed_rule_id: Some("WAFRED-1002".into()),
+            skip_rule_id: None,
             name: "SQL 注入检测".into(),
             ..waf_rule_row()
         };
@@ -2942,6 +2977,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -2963,6 +2999,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3037,6 +3074,7 @@ mod tests {
             monitor_managed_rules: managed_rules,
             body_stage_timeout_secs: DEFAULT_BODY_STAGE_TIMEOUT_SECS,
             inherit_global: false,
+            auto_ban: serde_json::json!(wafred_proto::WafAutoBan::RECOMMENDED),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -3058,6 +3096,7 @@ mod tests {
             mode: mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3126,6 +3165,7 @@ mod tests {
             mode: mode::BLOCK.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3174,6 +3214,7 @@ mod tests {
             mode: mode::BLOCK.into(),
             priority: 0,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

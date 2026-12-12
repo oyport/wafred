@@ -417,6 +417,7 @@ fn control_plane_waf(blocking: bool) -> Arc<WafEngine> {
         monitor_managed_rules: HashSet::new(),
         disabled_managed_rules: HashSet::new(),
         monitor_custom_rules: HashSet::new(),
+        rule_exceptions: Default::default(),
         threshold: 40,
         paranoia_level: 2,
         max_decode_layers: 3,
@@ -950,6 +951,18 @@ pub async fn waf_guard(
                     .map(|value| (name.as_str().to_string(), value.to_string()))
             })
             .collect(),
+        host: parts
+            .uri
+            .host()
+            .map(str::to_string)
+            .or_else(|| {
+                parts
+                    .headers
+                    .get("host")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default(),
         body: bytes.as_ref().filter(|bytes| !bytes.is_empty()).cloned(),
         client_ip,
         country_code: None,

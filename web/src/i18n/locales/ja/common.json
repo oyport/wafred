@@ -137,7 +137,10 @@
       "globalPolicies": "グローバルポリシー"
     },
     "globalSecurityPolicy": "セキュリティベースライン",
-    "globalDeliveryPolicy": "配信・キャッシュ"
+    "globalDeliveryPolicy": "配信・キャッシュ",
+    "adminAuth": "コンソール認証",
+    "siteAuth": "サイト認証",
+    "apiKeys": "API キー"
   },
   "sidebar": {
     "collapse": "折りたたむ",
@@ -232,7 +235,15 @@
     "saveFailed": "保存に失敗しました",
     "rename": "名前を変更",
     "saved": "保存しました",
-    "updated": "更新日時"
+    "updated": "更新日時",
+    "tls": {
+      "selfSigned": "自己署名",
+      "trusted": "信頼済み",
+      "pending": "申請中",
+      "failed": "失敗",
+      "disabled": "HTTPS 未使用",
+      "expired": "期限切れ"
+    }
   },
   "status": {
     "active": "アクティブ",
@@ -390,7 +401,17 @@
     "welcomeBack": "おかえりなさい",
     "featureMultiSite": "マルチサイト保護",
     "featureEdge": "エッジデプロイ型エージェント",
-    "featureAnalytics": "リアルタイム分析"
+    "featureAnalytics": "リアルタイム分析",
+    "oidcDivider": "または",
+    "continueWith": "{{provider}} で続行",
+    "noLoginMethods": "サインイン方法が有効になっていません。管理者にコンソール認証の設定を依頼してください。",
+    "emergencyLogin": "緊急ローカルサインイン",
+    "oidcCallbackTitle": "サインインを完了しています",
+    "oidcCallbackDescription": "ID プロバイダーとのハンドシェイクを完了しています…",
+    "oidcCallbackFailed": "サインインを完了できませんでした。",
+    "oidcCallbackFailedTitle": "サインイン失敗",
+    "oidcCallbackMissingCode": "コールバックに認可コードがありません。",
+    "backToLogin": "サインインに戻る"
   },
   "pages": {
     "origin": {
@@ -762,7 +783,24 @@
       "allowEnabledHint": "許可ルールを無効にするとホワイトリストの免除が消え、後続のブロックルールが再び適用されます。",
       "allowBlockConflictBadge": "無効な組み合わせ",
       "blockWithAllowTitle": "許可ルールが {{count}} 件ありますが、ブロック モードに切り替えますか？",
-      "blockWithAllowDescription": "許可ルールはブロックしません。「許可＋ブロック モード」の既存ルールはブロックしなくなります。続行しますか？"
+      "blockWithAllowDescription": "許可ルールはブロックしません。「許可＋ブロック モード」の既存ルールはブロックしなくなります。続行しますか？",
+      "autoBan": {
+        "title": "WAF の自動 IP ブロック",
+        "hint": "各エージェントで、WAF がブロックしたリクエストをサイトと送信元 IP ごとに集計します。しきい値に達すると IP をブロックします。オフにすると、このポリシーによる IP ブロックを解除し、WAF のリクエストブロックは継続します。",
+        "window_secs": "集計ウィンドウ（秒）",
+        "threshold": "ブロック件数のしきい値",
+        "duration_secs": "IP ブロック期間（秒）"
+      },
+      "ruleException": "ルール除外",
+      "relatedRule": "関連ルール",
+      "relatedRuleUnavailable": "ルールを参照できません",
+      "viewRelatedRule": "ルールを表示",
+      "ruleExceptionEffect": "下記の条件に一致するリクエストはこのルールを除外します。他の WAF 検査は適用されます。",
+      "ruleExceptionConditions": "一致条件",
+      "ruleExceptionEnabled": "この除外を有効にする",
+      "editRuleException": "ルール除外を編集",
+      "createRuleException": "除外を作成",
+      "ruleExceptionIncomplete": "すべての条件に値を入力するか、不要な条件を削除してください。"
     },
     "rateLimiting": {
       "countingMode": "カウント方式",
@@ -1816,7 +1854,14 @@
       "flushHint": "すべてのエージェントにバッファ内のログの即時送信を依頼します。同期されるのはエージェントのバッファに入っているログのみです。チャンネル満杯で破棄されたログは復元できません。",
       "flushDone": "{{delivered}} エージェントに通知、{{offline}} はオフライン",
       "flushDoneHint": "バッファ内のログを送信しています。",
-      "flushFailed": "エージェントへの通知に失敗しました"
+      "flushFailed": "エージェントへの通知に失敗しました",
+      "quickAllow": {
+        "title": "クイック許可",
+        "noTarget": "このイベントではブロックしたルールを特定できません",
+        "scope": "関連ルールと一致条件を確認して、{{host}} のサイトに除外を作成します。",
+        "name": "イベント #{{id}} のルール除外",
+        "source": "元のセキュリティイベント #{{id}}"
+      }
     },
     "agents": {
       "title": "エージェント",
@@ -2073,7 +2118,8 @@
       "settingsHeartbeat": "コネクターのハートビート間隔（秒）",
       "settingsHeartbeatHint": "コネクターがコントロールプレーンに状態を報告する間隔です。",
       "settingsTokenTtl": "エッジセッショントークンの有効期間（秒）",
-      "settingsTokenTtlHint": "エッジノードが受け入れるセッショントークンの最長期間です。短くすると、切断中のエッジが失効済みトンネルを受け入れる時間を抑えられます。"
+      "settingsTokenTtlHint": "エッジノードが受け入れるセッショントークンの最長期間です。短くすると、切断中のエッジが失効済みトンネルを受け入れる時間を抑えられます。",
+      "title": "トンネル"
     },
     "notifications": {
       "title": "通知",
@@ -2313,7 +2359,8 @@
       "authScope": "認証範囲",
       "authScopeHint": "パス制限のみの範囲を使うには、サインイン方式を「ID プロバイダーのみ」に設定してください。",
       "authScope_site": "サイト全体",
-      "authScope_path": "パス制限のみ"
+      "authScope_path": "パス制限のみ",
+      "manageProviders": "ID プロバイダーを管理"
     },
     "account": {
       "title": "API キーとユーザー",
@@ -2724,7 +2771,13 @@
       "pqPrefer": "優先（既定）",
       "pqRequire": "PQ のみ",
       "pqOff": "オフ",
-      "tlsPqSaved": "耐量子 TLS の既定値を更新しました"
+      "tlsPqSaved": "耐量子 TLS の既定値を更新しました",
+      "proxyBody": "リクエストボディ上限",
+      "proxyBodyDescription": "生成されたプロキシロケーションで個別の上限がない場合に受け付ける最大リクエストボディです。",
+      "proxyBodySize": "最大ボディサイズ",
+      "proxyBodyHint": "16MB や 1GiB などのサイズを指定します。0 は無制限です。",
+      "proxyBodyScopeHint": "個別のボディ上限を持たないすべてのサイトに適用されます。保存すると接続中の agent に即座に配信されます。既定値は 16MB です。",
+      "proxyBodySaved": "リクエストボディ上限を保存しました"
     },
     "geo": {
       "title": "地域制限",
@@ -2878,7 +2931,20 @@
       "rainbowDnsDocs": "API ドキュメントを見る",
       "rainbowDnsUidPlaceholder": "ユーザー UID",
       "rainbowDnsKeyPlaceholder": "API キー",
-      "rainbowDnsConfigRequired": "Rainbow DNS には endpoint、uid、key が必要です。"
+      "rainbowDnsConfigRequired": "Rainbow DNS には endpoint、uid、key が必要です。",
+      "acmeReadiness": "事前チェック",
+      "checkSiteSelected": "サイト選択済み",
+      "checkEmail": "メール入力済み",
+      "checkIssuer": "利用可能な発行者ノードあり",
+      "checkNoIssuer": "利用可能な発行者ノードがありません — 注文は実行できません。",
+      "checkHttp01": "HTTP-01：CA は http://{{domain}}/… にアクセスします。名前がこのサイトを提供するノードに解決し、80 番ポートが到達可能である必要があります。",
+      "checkDns01": "DNS-01：DNS プロバイダーの認証情報が必要です。ワイルドカードは DNS-01 必須です。",
+      "submitAnyway": "それでも送信（注文は発行者を待ちます）",
+      "acmeEmailRequired": "ACME 注文にはメールアドレスが必要です。",
+      "pendingFallback": "発行が完了するまで、サイトは自己署名証明書を使い続けます（ブラウザ警告が出ます）。",
+      "pendingNoIssuer": "発行者ノードの実行待ち",
+      "specifyIssuer": "発行者を指定",
+      "checkIssuerUnknown": "発行者ノードの状態を取得できませんでした。"
     },
     "blockedIps": {
       "title": "IP ブラックリスト",
@@ -3400,7 +3466,18 @@
         "headerXff": "X-Forwarded-For（デフォルト）",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP（Cloudflare）",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "カスタム…",
+        "headerCustomLabel": "カスタムヘッダー名",
+        "headerCustomHint": "CDN が設定する任意の HTTP ヘッダー名（例: cdn-src-ip）。保存時に前後の空白を除去して小文字化し、データプレーンは単一の値として読み取ります。",
+        "lastHopXffOnly": "X-Forwarded-For のみに適用されます。カスタムヘッダーは単一のアドレスとして読まれ、重複したヘッダーは接続元アドレスにフォールバックします。",
+        "headerErrors": {
+          "empty": "CDN がクライアント IP を格納するヘッダー名を入力してください",
+          "tooLong": "ヘッダー名は 64 文字以内で指定してください",
+          "invalidChars": "ヘッダー名に使えるのは英数字と !#$%&'*+-.^_`|~ のみです",
+          "denied": "このヘッダーはクライアント IP の取得には使えません（ホップバイホップ・フレーミング・認証情報系のヘッダーです）",
+          "forwarded": "標準の Forwarded ヘッダーは解析されません。X-Forwarded-For を使用してください"
+        }
       },
       "verifyCertDisabledHint": "「HTTPS オリジン」をオンにすると証明書検証を設定できます（HTTP オリジンには TLS ハンドシェイクがなく、検証対象がありません）。",
       "certFollowGlobal": "証明書検証：デプロイ既定に従う",
@@ -3449,7 +3526,13 @@
         "headerNote": "この値はリクエストボディとレスポンス段階に適用されます。リクエストライン/ヘッダー段階はリスナー既定の 60 秒で保護されます。HTTP/2 では書き込み予算はストリーム単位で、読み取りは Pingora が管理します。",
         "range": "{{min}} から {{max}} までの整数を入力してください",
         "saved": "ダウンストリームタイムアウトを保存しました"
-      }
+      },
+      "pqMode": "上流 PQ ポリシー",
+      "pqModeHint": "inherit は展開設定に従います。prefer/require/off はこのプールの TLS 1.3 グループ順を固定します。",
+      "pqInherit": "展開設定を継承",
+      "pqPrefer": "PQ を優先",
+      "pqRequire": "PQ のみ",
+      "pqOff": "オフ"
     },
     "profile": {
       "title": "アカウント設定",
@@ -3578,6 +3661,97 @@
       "deleteFailed": "制限を削除できませんでした",
       "deleteTitle": "パス制限を削除",
       "deleteDescription": "「{{name}}」を削除します。この操作は元に戻せません。"
+    },
+    "adminAuth": {
+      "title": "コンソール認証",
+      "description": "このコンソールにサインインできるアカウントと ID を管理します。"
+    },
+    "siteAuth": {
+      "title": "サイト認証",
+      "description": "保護されたサイトが使用する ID プロバイダーと訪問者アカウント。",
+      "quickNav": "クイックナビゲーション"
+    },
+    "apiKeys": {
+      "title": "API キー",
+      "description": "エージェントと連携用の API 認証情報を管理します。"
+    },
+    "consoleAuth": {
+      "tabUsers": "コンソールユーザー",
+      "tabProviders": "OIDC プロバイダー",
+      "tabPolicy": "サインインポリシー",
+      "policyTitle": "サインインポリシー",
+      "policyHint": "このコンソールにサインインできる方式を選択します。少なくとも 1 つ有効にしてください。",
+      "password": "パスワード",
+      "passwordHint": "ローカルのメールアドレスとパスワード。",
+      "passkey": "Passkey",
+      "passkeyHint": "WebAuthn Passkey のサインインと登録。",
+      "oidc": "OIDC",
+      "oidcHint": "コンソール専用の OpenID Connect プロバイダー。",
+      "oidcOnly": "OIDC のみ",
+      "oidcOnlyHint": "ローカル方式を無効にし、OIDC と緊急ローカル管理者のみ許可します。",
+      "save": "ポリシーを保存",
+      "saved": "サインインポリシーを保存しました",
+      "cannotEnable": "OIDC のみを有効にできません",
+      "blockers": "先に解決してください：",
+      "breakGlass": "緊急管理者",
+      "noBreakGlass": "未指定",
+      "oidcAdmins": "OIDC 管理者",
+      "enabledProviders": "有効なプロバイダー",
+      "providersTitle": "コンソール OIDC プロバイダー",
+      "providersHint": "コンソール専用の ID プロバイダー。サイトの ID プロバイダーは別途管理します。",
+      "addProvider": "プロバイダーを追加",
+      "editProvider": "プロバイダーを編集",
+      "name": "名前",
+      "issuer": "Issuer URL",
+      "clientId": "クライアント ID",
+      "secret": "クライアントシークレット",
+      "secretStored": "シークレット保存済み。空欄なら保持します。",
+      "scopes": "スコープ",
+      "callback": "コールバック URL",
+      "enabled": "有効",
+      "autoProvision": "ユーザーを自動作成",
+      "autoProvisionHint": "有効なロールマッピングが一致し、ID Token に検証済みメールがある場合にコンソールユーザーを作成します。既存アカウントへのメール自動リンクは行いません。",
+      "mappingHint": "マッピングは任意の ID Token クレームを参照できます。`groups` は一例で、返されない場合は `email` と `eq` で対象メールアドレスにロールを割り当てられます。欠落したクレームのルールはスキップされ、自動作成には `email_verified=true` と同一メールの既存コンソールアカウントがないことが必要です。",
+      "useEmailMapping": "メールマッピングを使用",
+      "allowPrivate": "プライベートネットワークを許可",
+      "allowPrivateHint": "内部 IdP に必要。リンクローカル/metadata は引き続き拒否します。",
+      "allowInsecure": "HTTP を許可",
+      "allowInsecureHint": "開発専用。プライベートネットワークの許可が必要です。",
+      "roleMappings": "ロールマッピング",
+      "addMapping": "マッピングを追加",
+      "claim": "クレーム",
+      "operator": "演算子",
+      "value": "値",
+      "role": "ロール",
+      "priority": "優先度",
+      "mappingSaved": "ロールマッピングを保存しました",
+      "mappingDeleted": "ロールマッピングを削除しました",
+      "providerSaved": "プロバイダーを保存しました",
+      "providerCreated": "プロバイダーを作成しました",
+      "providerDeleted": "プロバイダーを削除しました",
+      "deleteProvider": "プロバイダーを削除",
+      "deleteProviderConfirm": "このプロバイダーを削除しますか？先にすべての ID を解除してください。",
+      "noProviders": "コンソール OIDC プロバイダーがありません",
+      "noProvidersHint": "追加すると、管理者が ID プロバイダーでサインインできます。",
+      "noMappings": "ロールマッピングがありません",
+      "noMappingsHint": "ユーザー自動作成には有効なマッピングが 1 つ以上必要です。",
+      "required": "必須",
+      "invalidOperator": "演算子が無効です",
+      "invalidRole": "ロールが無効です",
+      "linkIdentity": "OIDC ID をリンク",
+      "unlink": "解除",
+      "identities": "OIDC ID",
+      "noIdentities": "リンクされた ID はありません",
+      "linked": "ID をリンクしました",
+      "unlinked": "ID を解除しました",
+      "linkProvider": "プロバイダーを選択",
+      "breakGlassBadge": "緊急",
+      "oidcBadge": "OIDC",
+      "localBadge": "ローカル",
+      "makeBreakGlass": "緊急管理者に設定",
+      "clearBreakGlass": "緊急管理者を解除",
+      "breakGlassHint": "ローカル管理者を 1 人だけ緊急アカウントにできます。OIDC のみのポリシーを回避できます。",
+      "autoProvisionCreateHint": "先にプロバイダーを保存し、ロールマッピングを追加してから自動作成を有効にしてください。"
     }
   },
   "challengeLevels": {

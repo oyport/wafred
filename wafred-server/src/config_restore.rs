@@ -594,6 +594,24 @@ enum RowSanitisation {
 /// other violation skips the row and names it in the plan's warnings.
 fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
     match table {
+        "waf_settings" => {
+            let policy = row.get("auto_ban").cloned().and_then(|value| {
+                serde_json::from_value::<wafred_proto::WafAutoBan>(value).ok()
+            });
+            if policy.is_some_and(|policy| policy.is_valid()) {
+                RowSanitisation::Keep
+            } else {
+                let policy = if row.get("auto_ban").is_none_or(Value::is_null) {
+                    wafred_proto::WafAutoBan::LEGACY
+                } else {
+                    wafred_proto::WafAutoBan::RECOMMENDED
+                };
+                row["auto_ban"] = json!(policy);
+                RowSanitisation::Rewritten(
+                    "WAF automatic IP ban policy normalised",
+                )
+            }
+        },
         "rules" => {
             let name = json_key(row, "name").unwrap_or_default();
             let expression = json_key(row, "expression").unwrap_or_default();
@@ -601,6 +619,21 @@ fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
             let rule_mode = json_key(row, "mode").unwrap_or_default();
             let severity =
                 row.get("severity").and_then(Value::as_i64).unwrap_or(3) as i32;
+            if let Some(target) =
+                row.get("skip_rule_id").filter(|value| !value.is_null())
+            {
+                if !target.as_str().is_some_and(|id| !id.is_empty())
+                    || row
+                        .get("managed_rule_id")
+                        .is_some_and(|id| !id.is_null())
+                    || rule_action != "log"
+                    || rule_mode != "monitor"
+                {
+                    return RowSanitisation::Skip(
+                        "invalid scoped WAF rule exception".into(),
+                    );
+                }
+            }
             match check_rule_fields(
                 &name,
                 &expression,
@@ -695,6 +728,22 @@ fn compute_change(
 /// historical whole-site scope and works on every agent).
 fn row_scope_requirements(table: &str, row: &Value) -> Vec<ScopeRequirement> {
     match table {
+        "waf_settings" => row
+            .get("auto_ban")
+            .map(crate::api::waf_settings::read_auto_ban)
+            .map(|policy| {
+                crate::api::capabilities::auto_ban_requirements(&policy)
+            })
+            .unwrap_or_default(),
+        "rules"
+            if row.get("skip_rule_id").and_then(Value::as_str).is_some()
+                && row
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true) =>
+        {
+            vec![crate::api::capabilities::WAF_RULE_EXCEPTION_REQUIREMENT]
+        },
         "site_path_exceptions" => {
             let match_type = json_key(row, "match_type").unwrap_or_default();
             let skip_layers: Vec<String> = row
@@ -1888,7 +1937,7 @@ mod tests {
         let mut row = json!({"id": 1, "anything": "goes"});
         assert_eq!(
             RowSanitisation::Keep,
-            sanitise_restored_row("waf_settings", &mut row)
+            sanitise_restored_row("sites", &mut row)
         );
     }
 

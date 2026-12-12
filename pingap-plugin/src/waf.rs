@@ -1010,7 +1010,7 @@ struct SiteContext {
     /// The site's engine mode. WAF auto-blocks produced while the site was
     /// in block mode are skipped once the site leaves it (monitor/off) so a
     /// mode switch is never overridden by stale edge refusals.
-    waf_mode: Option<CacheWafMode>,
+    waf_auto_ban_enforcing: bool,
     /// Site-level deep body inspection (advanced mode): inspect request
     /// bodies even when the plugin-level `inspect_body` switch is off.
     inspect_body: bool,
@@ -1071,7 +1071,13 @@ impl SiteContext {
             basic_auth,
             paused: site_rules.is_paused(),
             observation_mode: site_rules.observation_mode,
-            waf_mode: waf_cfg.map(|cfg| cfg.mode),
+            waf_auto_ban_enforcing: waf_cfg.is_some_and(|cfg| {
+                cfg.enabled
+                    && cfg.mode == CacheWafMode::Block
+                    && cfg.auto_ban.is_none_or(|policy| {
+                        policy.enabled && policy.is_valid()
+                    })
+            }),
             inspect_body: waf_cfg
                 .filter(|cfg| cfg.enabled && cfg.mode != CacheWafMode::Off)
                 .is_some_and(|cfg| cfg.advanced_mode),
@@ -1093,11 +1099,14 @@ impl SiteContext {
             allow_rules_need_body: waf_cfg
                 .filter(|cfg| cfg.enabled && cfg.mode != CacheWafMode::Off)
                 .is_some_and(|cfg| {
-                    cfg.custom_rules.iter().any(|rule| {
-                        rule.enabled
-                            && rule.action == CacheWafAction::Allow
-                            && rule.expression.contains("request.body")
-                    })
+                    cfg.rule_exceptions
+                        .iter()
+                        .any(|rule| rule.expression.contains("request.body"))
+                        || cfg.custom_rules.iter().any(|rule| {
+                            rule.enabled
+                                && rule.action == CacheWafAction::Allow
+                                && rule.expression.contains("request.body")
+                        })
                 }),
             path_restrictions: PathRestrictions::build(
                 &site_rules.path_restrictions,
@@ -1568,6 +1577,36 @@ impl GeoRule {
 // Bot protection (user-agent classification)
 // ─────────────────────────────────────────────────────────────
 
+/// An IPv4-mapped prefix is the IPv4 network it stands for.
+///
+/// `::ffff:192.168.1.0/120` is `192.168.1.0/24`. The client address is
+/// canonicalised before it is compared (a dual-stack listener reports an IPv4
+/// client as `::ffff:a.b.c.d`), and an [`IpNet`] never contains an address of
+/// the other family, so a configured range written in the mapped form has to
+/// be stored as the IPv4 network or it matches nothing. A prefix shorter than
+/// 96 also holds addresses that are not mapped, and stays IPv6. An IPv4
+/// network is returned as it was written.
+///
+/// Keep this in sync with the other copies of `canonical_net` in the tree;
+/// the `< 96` guard is load-bearing (a shorter prefix also covers non-mapped
+/// addresses).
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    if v6.prefix_len() < 96 {
+        return net;
+    }
+    let Some(addr) = v6.network().to_ipv4_mapped() else {
+        return net;
+    };
+    // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
+    IpNet::V4(
+        ipnet::Ipv4Net::new(addr, v6.prefix_len() - 96)
+            .expect("mapped prefix is 0..=32"),
+    )
+}
+
 /// What bot protection does with a non-browser user agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BotAction {
@@ -1626,8 +1665,15 @@ impl BotPolicy {
                 .iter()
                 .filter_map(|range| {
                     let raw = range.trim();
+                    // A range written in the IPv4-mapped form is the IPv4
+                    // network it stands for; the peer is compared in
+                    // canonical form below.
                     raw.parse::<IpNet>()
-                        .or_else(|_| raw.parse::<IpAddr>().map(IpNet::from))
+                        .map(canonical_net)
+                        .or_else(|_| {
+                            raw.parse::<IpAddr>()
+                                .map(|ip| IpNet::from(ip.to_canonical()))
+                        })
                         .ok()
                 })
                 .collect(),
@@ -1664,7 +1710,12 @@ impl BotPolicy {
         user_agent: &str,
     ) -> BotDecision {
         if let Some(ip) = client_ip
-            && self.verified_ranges.iter().any(|range| range.contains(&ip))
+            // The ranges are stored canonical (`canonical_net`), so a mapped
+            // peer has to be collapsed to its IPv4 form before the check.
+            && self
+                .verified_ranges
+                .iter()
+                .any(|range| range.contains(&ip.to_canonical()))
         {
             return BotDecision::Pass;
         }
@@ -2962,8 +3013,7 @@ struct PendingAccess {
 /// Response facts gathered before the access entry is emitted.
 struct ResponseFacts {
     status_code: u32,
-    /// Status the origin returned. Equals `status_code` when the edge answered
-    /// itself (block/challenge/rate limit), per the access-log contract.
+    /// Status the origin returned, or zero if the edge generated the response.
     upstream_status: u32,
     upstream_addr: String,
     upstream_latency_ms: u64,
@@ -2994,7 +3044,7 @@ impl ResponseFacts {
     fn generated(status_code: u32) -> Self {
         Self {
             status_code,
-            upstream_status: status_code,
+            upstream_status: 0,
             upstream_addr: String::new(),
             upstream_latency_ms: 0,
             headers: Vec::new(),
@@ -3264,10 +3314,6 @@ pub const PENDING_ACCESS_SWEEP_TTL: Duration = Duration::from_secs(45);
 /// Orphaned entries (e.g. upstream connect failures that bypass
 /// `handle_response`) are evicted once they outlive this window.
 const PENDING_ACCESS_TTL: Duration = Duration::from_secs(60);
-
-/// Default edge refusal window after a WAF block verdict: repeat requests
-/// from the same client are dropped before the engine runs again.
-const WAF_AUTO_BLOCK_SECS: u64 = 600;
 
 /// Outstanding request-facts entries are capped: each carries up to 64 KiB
 /// of body prefix (and header vectors), so an unbounded map is a direct
@@ -4369,6 +4415,21 @@ fn build_site_engine(
             r.mode
         }
     };
+    let mut rule_exceptions: HashMap<String, Vec<Expression>> = HashMap::new();
+    for exception in &cfg.rule_exceptions {
+        match parse_expression(&exception.expression).and_then(|mut expr| {
+            expr.resolve_ip_groups(ip_groups)?;
+            Ok(expr)
+        }) {
+            Ok(expr) => rule_exceptions
+                .entry(exception.target_rule_id.clone())
+                .or_default()
+                .push(expr),
+            Err(err) => {
+                warn!(target = %exception.target_rule_id, %err, "WAF rule exception could not be compiled")
+            },
+        }
+    }
     let monitor_custom_rules: std::collections::HashSet<String> = cfg
         .custom_rules
         .iter()
@@ -4451,6 +4512,7 @@ fn build_site_engine(
             .map(|o| o.rule_id.clone())
             .collect(),
         monitor_custom_rules,
+        rule_exceptions,
         threshold: if cfg.anomaly_threshold > 0 {
             cfg.anomaly_threshold
         } else {
@@ -5070,7 +5132,7 @@ impl WafPlugin {
             },
             _ => {},
         }
-        let verdict = match choice {
+        let mut verdict = match choice {
             EngineChoice::Site(engine) => engine.inspect(request_data),
             EngineChoice::Base => {
                 let guard =
@@ -5252,6 +5314,31 @@ impl WafPlugin {
             return VerdictOutcome::Deferred;
         }
         let rule_name = rule_name_of(&verdict);
+        let blocked_response = (verdict.action == WafAction::Block)
+            .then(|| block_page(request_id, &verdict.details));
+        if blocked_response.is_some()
+            && let Some(agent) = agent
+        {
+            let reason = if rule_name.is_empty() {
+                verdict
+                    .enforced_rule_id
+                    .as_deref()
+                    .or_else(|| {
+                        verdict.matched_rules.first().map(String::as_str)
+                    })
+                    .unwrap_or("WAF block verdict")
+            } else {
+                &rule_name
+            };
+            if let Some(detail) = agent.rule_cache.record_waf_block(
+                site_id,
+                &request_data.client_ip,
+                reason,
+            ) {
+                verdict.details.push_str("; auto_ban_created=true ");
+                verdict.details.push_str(&detail);
+            }
+        }
         Self::log_event(
             site_id,
             request_id,
@@ -5261,19 +5348,8 @@ impl WafPlugin {
             &rule_name,
             Self::engine_event_type(&verdict),
         );
-        let (response, challenged) = if verdict.action == WafAction::Block {
-            // Auto-block the client for a grace window: repeat requests are
-            // refused at the edge (see the entry check above) instead of
-            // running the engine every time.
-            if let Some(agent) = agent {
-                agent.block_ip(
-                    site_id,
-                    &request_data.client_ip,
-                    Some(Duration::from_secs(WAF_AUTO_BLOCK_SECS)),
-                    &format!("waf: {rule_name}"),
-                );
-            }
-            (block_page(request_id, &verdict.details), false)
+        let (response, challenged) = if let Some(response) = blocked_response {
+            (response, false)
         } else {
             if skip_challenge {
                 // The path exception exempts this request from challenges.
@@ -5450,6 +5526,7 @@ impl TryFrom<&PluginConf> for WafPlugin {
             disabled_managed_rules: Default::default(),
             // Standalone mode has no custom rules to downgrade.
             monitor_custom_rules: Default::default(),
+            rule_exceptions: Default::default(),
             threshold: anomaly_threshold,
             paranoia_level,
             max_decode_layers: 3,
@@ -5769,6 +5846,7 @@ impl Plugin for WafPlugin {
             path: path.clone(),
             query: query.clone(),
             headers,
+            host: host.clone(),
             body: None,
             client_ip,
             country_code: country,
@@ -5827,9 +5905,9 @@ impl Plugin for WafPlugin {
             && let Some(agent) = &agent
         {
             let waf_blocks_suppressed = observe
-                || context.as_ref().is_some_and(|site| {
-                    site.waf_mode != Some(CacheWafMode::Block)
-                });
+                || context
+                    .as_ref()
+                    .is_some_and(|site| !site.waf_auto_ban_enforcing);
             if let Some(reason) =
                 agent.blocked_reason(&site_id, &request_data.client_ip)
                 && !(waf_blocks_suppressed && reason.starts_with("waf: "))
@@ -7611,9 +7689,11 @@ ml_threshold = 0.75
             rce_detection: true,
             lfi_detection: true,
             ssrf_detection: true,
+            auto_ban: None,
             bot_detection: true,
             custom_rules: Vec::new(),
             managed_overrides: Vec::new(),
+            rule_exceptions: Vec::new(),
             ml_enabled: false,
             ml_model_path: String::new(),
             ml_threshold: 0.0,
@@ -7687,6 +7767,7 @@ ml_threshold = 0.75
                 ("User-Agent".into(), "Mozilla/5.0".into()),
                 ("Host".into(), "bench.example.net".into()),
             ],
+            host: "bench.example.net".into(),
             body: None,
             client_ip: "203.0.113.10".into(),
             country_code: None,
@@ -7753,12 +7834,12 @@ ml_threshold = 0.75
             vec![custom_rule("block-it", CacheWafMode::Block, "blocked")];
         let rules = site_rules(Some(cfg));
         let ctx = SiteContext::build(&rules);
-        assert_eq!(ctx.waf_mode, Some(CacheWafMode::Monitor));
+        assert!(!ctx.waf_auto_ban_enforcing);
         assert!(matches!(ctx.choice(&rules), EngineChoice::Site(_)));
 
         let no_posture = site_rules(None);
         let base = SiteContext::build(&no_posture);
-        assert_eq!(base.waf_mode, None);
+        assert!(!base.waf_auto_ban_enforcing);
         assert!(matches!(base.choice(&no_posture), EngineChoice::Base));
     }
 
@@ -8673,6 +8754,7 @@ inspect_body = true"###,
     /// mode (0=off, 1=monitor, 2=block).
     async fn install_agent_with_site_mode(
         waf_mode: i32,
+        auto_ban: Option<proto::WafAutoBan>,
     ) -> (
         tokio::sync::MutexGuard<'static, ()>,
         Arc<WafredAgent>,
@@ -8697,6 +8779,17 @@ inspect_body = true"###,
                         waf: Some(proto::WafConfig {
                             enabled: true,
                             mode: waf_mode,
+                            auto_ban,
+                            custom_rules: vec![proto::WafRule {
+                                id: "auto-ban-test".into(),
+                                name: "Auto ban test".into(),
+                                expression: r#"http.request.uri.path eq "/waf-auto-ban-test""#.into(),
+                                action: proto::WafAction::Block as i32,
+                                mode: proto::WafMode::Block as i32,
+                                severity: 1,
+                                enabled: true,
+                                ..Default::default()
+                            }],
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -8719,7 +8812,7 @@ inspect_body = true"###,
     /// not keep refusing clients. Rate-limit blocks keep enforcing.
     #[tokio::test]
     async fn test_waf_auto_block_skipped_in_site_monitor_mode() {
-        let (_guard, agent, _dir) = install_agent_with_site_mode(1).await; // monitor
+        let (_guard, agent, _dir) = install_agent_with_site_mode(1, None).await; // monitor
         let plugin = WafPlugin::new(
             &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
         )
@@ -8801,7 +8894,7 @@ inspect_body = true"###,
     /// against.
     #[tokio::test]
     async fn test_waf_auto_block_enforced_in_block_mode() {
-        let (_guard, agent, _dir) = install_agent_with_site_mode(2).await; // block
+        let (_guard, agent, _dir) = install_agent_with_site_mode(2, None).await; // block
         let plugin = WafPlugin::new(
             &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
         )
@@ -8814,6 +8907,43 @@ inspect_body = true"###,
             panic!("expected the auto-block to answer");
         };
         assert_eq!(http::StatusCode::FORBIDDEN, resp.status);
+    }
+
+    #[tokio::test]
+    async fn test_waf_auto_ban_threshold_and_unblock() {
+        let policy = proto::WafAutoBan {
+            enabled: true,
+            threshold: 2,
+            ..proto::WafAutoBan::RECOMMENDED
+        };
+        let (_guard, agent, _dir) =
+            install_agent_with_site_mode(2, Some(policy)).await;
+        let cache = &agent.rule_cache;
+        let ip = "203.0.113.7";
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+        let send_match =
+            || run_path_request_from(&plugin, "/waf-auto-ban-test", ip);
+        assert!(
+            matches!(send_match().await, RequestPluginResult::Respond(resp) if resp.status == http::StatusCode::FORBIDDEN)
+        );
+        assert!(!cache.is_ip_blocked("site-1", ip));
+        assert!(
+            matches!(send_match().await, RequestPluginResult::Respond(resp) if resp.status == http::StatusCode::FORBIDDEN)
+        );
+        let expiry = cache.blocked_expires_at("site-1", ip);
+        assert!(expiry.flatten().is_some());
+        assert!(
+            matches!(run_request(&plugin, ip).await, RequestPluginResult::Respond(resp) if resp.status == http::StatusCode::FORBIDDEN)
+        );
+        assert_eq!(cache.blocked_expires_at("site-1", ip), expiry);
+        cache.unblock_ip("site-1", ip);
+        assert!(
+            matches!(send_match().await, RequestPluginResult::Respond(resp) if resp.status == http::StatusCode::FORBIDDEN)
+        );
+        assert!(!cache.is_ip_blocked("site-1", ip));
     }
 
     /// Builds one request with an explicit path and optional cookie header.
@@ -9168,6 +9298,7 @@ inspect_body = true"###,
             path: "/waf-facts".to_string(),
             query: "probe=1".to_string(),
             headers: headers.clone(),
+            host: "bench.example.net".into(),
             body: None,
             client_ip: "203.0.113.9".to_string(),
             country_code: Some("US".to_string()),
@@ -11321,6 +11452,67 @@ inspect_body = true"###,
         ));
     }
 
+    /// A trusted-crawler range written in the IPv4-mapped form is the IPv4
+    /// network it stands for, so a mapped prefix verifies the IPv4 client it
+    /// covers (and a mapped peer is matched as its IPv4 form). It used to be
+    /// stored as IPv6 and match nothing.
+    #[tokio::test]
+    async fn bot_ip_verification_mapped_range_matches_ipv4_client() {
+        let policy = BotPolicy::build(&CacheBotProtection {
+            enabled: true,
+            action: CacheWafAction::Block,
+            known_bots_whitelist: Vec::new(),
+            verified_bot_ranges: vec![
+                "::ffff:192.168.1.0/120".to_string(),
+                "::ffff:203.0.113.10".to_string(),
+                "::/0".to_string(),
+                "not-a-range".to_string(),
+            ],
+            dns_verification_enabled: false,
+        })
+        .unwrap();
+        // The malformed entry is still dropped; the mapped ones compile.
+        assert_eq!(policy.verified_ranges.len(), 3);
+
+        // Inside the mapped range, both spellings of the client address.
+        for ip in ["192.168.1.7", "::ffff:192.168.1.7"] {
+            assert!(
+                matches!(
+                    policy
+                        .evaluate(Some(ip.parse().unwrap()), "curl/8.4.0")
+                        .await,
+                    BotDecision::Pass
+                ),
+                "{ip}"
+            );
+        }
+        // A single mapped address is the IPv4 host it stands for.
+        assert!(matches!(
+            policy
+                .evaluate(Some("203.0.113.10".parse().unwrap()), "curl/8.4.0")
+                .await,
+            BotDecision::Pass
+        ));
+        // `::/0` stays IPv6-only: it covers an IPv6 client, not an IPv4 one.
+        assert!(matches!(
+            policy
+                .evaluate(Some("2001:db8::1".parse().unwrap()), "curl/8.4.0")
+                .await,
+            BotDecision::Pass
+        ));
+        for ip in ["192.168.2.1", "203.0.113.11", "8.8.8.8"] {
+            assert!(
+                matches!(
+                    policy
+                        .evaluate(Some(ip.parse().unwrap()), "curl/8.4.0")
+                        .await,
+                    BotDecision::Deny(_)
+                ),
+                "{ip}"
+            );
+        }
+    }
+
     #[test]
     fn contains_ignore_case_matches_substrings_only() {
         assert!(contains_ignore_case("curl/8.4.0", "CURL/"));
@@ -12435,6 +12627,7 @@ inspect_body = true"###,
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            host: String::new(),
             body: None,
             client_ip: "1.1.1.1".to_string(),
             country_code: None,
@@ -12684,6 +12877,7 @@ inspect_body = true"###,
             path: path.to_string(),
             query: String::new(),
             headers: Vec::new(),
+            host: String::new(),
             body: None,
             client_ip: ip.to_string(),
             country_code: None,

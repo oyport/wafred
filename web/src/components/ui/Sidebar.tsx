@@ -11,10 +11,11 @@ import {
   FunnelSimple,
   Prohibit,
   UserCircle,
+  ShieldCheck,
+  Key,
   FlowArrow,
   Bell,
   ClockCounterClockwise,
-  ShieldCheck,
   SlidersHorizontal,
   type Icon,
 } from '@phosphor-icons/react'
@@ -38,7 +39,12 @@ export interface SidebarProps {
 }
 
 /** Top-level routes gated by `RequireAdmin` in the router — never rendered. */
-const ADMIN_ONLY_PATHS = new Set(['/lifecycle', '/config-versions'])
+const ADMIN_ONLY_PATHS = new Set([
+  '/lifecycle',
+  '/config-versions',
+  '/admin-auth',
+  '/site-auth',
+])
 
 /**
  * Global navigation only. Site-scoped surfaces (basic, protection,
@@ -69,6 +75,7 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
       labelKey: 'nav.group.securityAssets',
       items: [
         { to: '/sites', labelKey: 'nav.sites', icon: Globe },
+        { to: '/site-auth', labelKey: 'nav.siteAuth', icon: ShieldCheck },
         { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
         { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
         { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },
@@ -99,7 +106,8 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
           labelKey: 'nav.configVersions',
           icon: ClockCounterClockwise,
         },
-        { to: '/account', labelKey: 'nav.account', icon: UserCircle },
+        { to: '/admin-auth', labelKey: 'nav.adminAuth', icon: UserCircle },
+        { to: '/api-keys', labelKey: 'nav.apiKeys', icon: Key },
         { to: '/settings', labelKey: 'nav.settings', icon: Gear },
       ],
     },

@@ -139,7 +139,14 @@ pub mod m20240101_000122_tls_settings;
 pub mod m20240101_000123_site_ssl_tls_posture;
 pub mod m20240101_000124_site_ssl_agent_backend;
 pub mod m20240101_000125_site_response_compression;
-pub mod m20240101_000127_geo_exempt_ips;
+pub mod m20240101_000126_backfill_certificate_metadata;
+pub mod m20240101_000127_backfill_certificate_domains;
+pub mod m20240101_000128_waf_auto_ban;
+pub mod m20240101_000129_waf_rule_exceptions;
+pub mod m20240101_000130_console_auth_users;
+pub mod m20240101_000131_console_oidc;
+pub mod m20240101_000132_login_history_method;
+pub mod m20240101_000133_geo_exempt_ips;
 
 use sea_orm_migration::prelude::*;
 
@@ -289,7 +296,14 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000123_site_ssl_tls_posture::Migration),
             Box::new(m20240101_000124_site_ssl_agent_backend::Migration),
             Box::new(m20240101_000125_site_response_compression::Migration),
-            Box::new(m20240101_000127_geo_exempt_ips::Migration),
+            Box::new(m20240101_000126_backfill_certificate_metadata::Migration),
+            Box::new(m20240101_000127_backfill_certificate_domains::Migration),
+            Box::new(m20240101_000128_waf_auto_ban::Migration),
+            Box::new(m20240101_000129_waf_rule_exceptions::Migration),
+            Box::new(m20240101_000130_console_auth_users::Migration),
+            Box::new(m20240101_000131_console_oidc::Migration),
+            Box::new(m20240101_000132_login_history_method::Migration),
+            Box::new(m20240101_000133_geo_exempt_ips::Migration),
         ]
     }
 }
@@ -301,7 +315,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 128);
+        assert_eq!(migrations.len(), 135);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

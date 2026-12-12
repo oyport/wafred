@@ -137,7 +137,10 @@
       "globalPolicies": "Global Policies"
     },
     "globalSecurityPolicy": "Security Baseline",
-    "globalDeliveryPolicy": "Delivery & Cache"
+    "globalDeliveryPolicy": "Delivery & Cache",
+    "adminAuth": "Console auth",
+    "siteAuth": "Site auth",
+    "apiKeys": "API keys"
   },
   "sidebar": {
     "collapse": "Collapse",
@@ -232,7 +235,15 @@
     "saveFailed": "Save failed",
     "rename": "Rename",
     "saved": "Saved",
-    "updated": "Updated"
+    "updated": "Updated",
+    "tls": {
+      "selfSigned": "Self-signed",
+      "trusted": "Trusted",
+      "pending": "Pending",
+      "failed": "Failed",
+      "disabled": "No HTTPS",
+      "expired": "Expired"
+    }
   },
   "status": {
     "active": "Active",
@@ -390,7 +401,17 @@
     "welcomeBack": "Welcome back",
     "featureMultiSite": "Multi-site protection",
     "featureEdge": "Edge-deployed agents",
-    "featureAnalytics": "Real-time analytics"
+    "featureAnalytics": "Real-time analytics",
+    "oidcDivider": "or",
+    "continueWith": "Continue with {{provider}}",
+    "noLoginMethods": "No sign-in method is enabled. Ask an administrator to configure console authentication.",
+    "emergencyLogin": "Emergency local sign-in",
+    "oidcCallbackTitle": "Completing sign-in",
+    "oidcCallbackDescription": "Finishing the identity provider handshake…",
+    "oidcCallbackFailed": "Sign-in could not be completed.",
+    "oidcCallbackFailedTitle": "Sign-in failed",
+    "oidcCallbackMissingCode": "The callback did not include an authorization code.",
+    "backToLogin": "Back to sign-in"
   },
   "pages": {
     "origin": {
@@ -762,7 +783,24 @@
       "allowEnabledHint": "Disabling an allow rule removes its whitelist exemption; later block rules apply again.",
       "allowBlockConflictBadge": "Invalid combo",
       "blockWithAllowTitle": "Switch to block mode with {{count}} allow rule(s)?",
-      "blockWithAllowDescription": "Allow rules cannot block. Legacy rules combining 'allow' with mode 'block' will silently stop blocking. Continue?"
+      "blockWithAllowDescription": "Allow rules cannot block. Legacy rules combining 'allow' with mode 'block' will silently stop blocking. Continue?",
+      "autoBan": {
+        "title": "Automatic WAF bans",
+        "hint": "Each agent counts blocked WAF requests per site and source IP. The IP is banned when it reaches the threshold. Turning this off clears bans from this policy while WAF request blocking continues.",
+        "window_secs": "Counting window (seconds)",
+        "threshold": "Blocked request threshold",
+        "duration_secs": "Ban duration (seconds)"
+      },
+      "ruleException": "Rule exception",
+      "relatedRule": "Related rule",
+      "relatedRuleUnavailable": "Rule unavailable",
+      "viewRelatedRule": "View rule",
+      "ruleExceptionEffect": "Requests that match the conditions below skip this rule. Other WAF checks still apply.",
+      "ruleExceptionConditions": "Match conditions",
+      "ruleExceptionEnabled": "Enable this exception",
+      "editRuleException": "Edit rule exception",
+      "createRuleException": "Create exception",
+      "ruleExceptionIncomplete": "Fill in each match condition or remove the condition explicitly."
     },
     "rateLimiting": {
       "countingMode": "Counting mode",
@@ -1816,7 +1854,14 @@
       "flushHint": "Ask all agents to push their buffered logs now. Only logs already in an agent’s buffer are synced — entries dropped when a channel was full cannot be recovered.",
       "flushDone": "Notified {{delivered}} agent(s), {{offline}} offline",
       "flushDoneHint": "Buffered logs are on their way.",
-      "flushFailed": "Failed to notify agents"
+      "flushFailed": "Failed to notify agents",
+      "quickAllow": {
+        "title": "Quick allow",
+        "noTarget": "This event has no identified blocking rule",
+        "scope": "Review the rule and its match conditions before creating the exception on the site serving {{host}}.",
+        "name": "Rule exception from event #{{id}}",
+        "source": "Source security event #{{id}}"
+      }
     },
     "agents": {
       "title": "Agents",
@@ -2073,7 +2118,8 @@
       "settingsHeartbeat": "Connector heartbeat interval (seconds)",
       "settingsHeartbeatHint": "How often the connector reports its status to the control plane.",
       "settingsTokenTtl": "Edge session token lifetime (seconds)",
-      "settingsTokenTtlHint": "Maximum lifetime of a session token accepted by edge nodes; a shorter value limits how long a disconnected edge can accept a revoked tunnel."
+      "settingsTokenTtlHint": "Maximum lifetime of a session token accepted by edge nodes; a shorter value limits how long a disconnected edge can accept a revoked tunnel.",
+      "title": "Tunnels"
     },
     "notifications": {
       "title": "Notifications",
@@ -2313,7 +2359,8 @@
       "authScope": "Authentication scope",
       "authScopeHint": "Path-only scope requires the sign-in method to be Identity provider only.",
       "authScope_site": "Entire site",
-      "authScope_path": "Path restrictions only"
+      "authScope_path": "Path restrictions only",
+      "manageProviders": "Manage identity providers"
     },
     "account": {
       "title": "API Keys & Users",
@@ -2724,7 +2771,13 @@
       "pqPrefer": "Prefer (default)",
       "pqRequire": "Require PQ",
       "pqOff": "Off",
-      "tlsPqSaved": "Post-quantum TLS defaults updated"
+      "tlsPqSaved": "Post-quantum TLS defaults updated",
+      "proxyBody": "Request body limit",
+      "proxyBodyDescription": "Maximum request body accepted by a generated proxy location that has no per-location cap of its own.",
+      "proxyBodySize": "Maximum body size",
+      "proxyBodyHint": "A size such as 16MB or 1GiB. Use 0 for unlimited.",
+      "proxyBodyScopeHint": "Applies to every site without its own body cap. Saving pushes the value to connected agents immediately; the default is 16MB.",
+      "proxyBodySaved": "Request body limit saved"
     },
     "geo": {
       "title": "Geo Restrictions",
@@ -2877,7 +2930,21 @@
       "usageUnavailable": "Could not confirm where this certificate is used. Go to the site SSL page to check before deleting.",
       "issuerAgent": "Issuer agent",
       "issuerAgentHint": "Only this agent receives DNS credentials and starts orders. Leave empty to use per-agent scope.",
-      "issuerAgentAuto": "Automatic (per agent)"
+      "issuerAgentAuto": "Automatic (per agent)",
+      "dnsProviderNone": "Select a provider",
+      "acmeReadiness": "Preflight",
+      "checkSiteSelected": "Site selected",
+      "checkEmail": "Email provided",
+      "checkIssuer": "An issuer node is available",
+      "checkNoIssuer": "No issuer node is available — the order cannot run.",
+      "checkHttp01": "HTTP-01: the CA fetches http://{{domain}}/…; the name must resolve to a node serving this site and port 80 must be reachable.",
+      "checkDns01": "DNS-01: requires DNS provider credentials; wildcards must use DNS-01.",
+      "submitAnyway": "Submit anyway (the order waits for an issuer)",
+      "acmeEmailRequired": "An ACME order needs an email address.",
+      "pendingFallback": "Until issuance completes the site keeps serving its self-signed certificate (browsers will warn).",
+      "pendingNoIssuer": "Waiting for an issuer node",
+      "specifyIssuer": "Choose issuer",
+      "checkIssuerUnknown": "Could not read the issuer status."
     },
     "blockedIps": {
       "title": "IP Blacklist",
@@ -3399,7 +3466,18 @@
         "headerXff": "X-Forwarded-For (default)",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP (Cloudflare)",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "Custom…",
+        "headerCustomLabel": "Custom header name",
+        "headerCustomHint": "Any HTTP header name your CDN sets, e.g. cdn-src-ip. Trimmed and lower-cased; the data plane reads it as a single address.",
+        "lastHopXffOnly": "Only applies to X-Forwarded-For: a custom header is read as a single address, and a duplicated header falls back to the peer address.",
+        "headerErrors": {
+          "empty": "Enter the header name your CDN sets for the client IP",
+          "tooLong": "The header name must be at most 64 characters",
+          "invalidChars": "A header name may only contain letters, digits and !#$%&'*+-.^_`|~",
+          "denied": "This header cannot carry the client IP: it is a hop-by-hop, framing or credential header",
+          "forwarded": "The standardized Forwarded header is not parsed — use X-Forwarded-For instead"
+        }
       },
       "downstreamTimeout": {
         "title": "Downstream timeout",
@@ -3583,6 +3661,97 @@
       "deleteFailed": "Failed to delete path restriction",
       "deleteTitle": "Delete path restriction?",
       "deleteDescription": "“{{name}}” will be deleted and matching requests will no longer use it."
+    },
+    "adminAuth": {
+      "title": "Console authentication",
+      "description": "Manage console accounts and the identities that can sign in to this dashboard."
+    },
+    "siteAuth": {
+      "title": "Site authentication",
+      "description": "Identity providers and visitor accounts that protected sites use.",
+      "quickNav": "Quick navigation"
+    },
+    "apiKeys": {
+      "title": "API keys",
+      "description": "Manage credentials for agents and integrations."
+    },
+    "consoleAuth": {
+      "tabUsers": "Console users",
+      "tabProviders": "OIDC providers",
+      "tabPolicy": "Login policy",
+      "policyTitle": "Login policy",
+      "policyHint": "Choose which methods can sign in to this console. At least one must stay enabled.",
+      "password": "Password",
+      "passwordHint": "Local email and password sign-in.",
+      "passkey": "Passkey",
+      "passkeyHint": "WebAuthn passkey sign-in and registration.",
+      "oidc": "OIDC",
+      "oidcHint": "Console-only OpenID Connect providers.",
+      "oidcOnly": "OIDC only",
+      "oidcOnlyHint": "Local methods are disabled; only OIDC and the emergency local administrator can sign in.",
+      "save": "Save policy",
+      "saved": "Login policy saved",
+      "cannotEnable": "Cannot enable OIDC-only yet",
+      "blockers": "Resolve these first:",
+      "breakGlass": "Break-glass administrator",
+      "noBreakGlass": "None selected",
+      "oidcAdmins": "OIDC administrators",
+      "enabledProviders": "Enabled providers",
+      "providersTitle": "Console OIDC providers",
+      "providersHint": "Identity providers used only by the console. Site identity sources are managed separately.",
+      "addProvider": "Add provider",
+      "editProvider": "Edit provider",
+      "name": "Name",
+      "issuer": "Issuer URL",
+      "clientId": "Client ID",
+      "secret": "Client secret",
+      "secretStored": "A secret is stored; leave empty to keep it.",
+      "scopes": "Scopes",
+      "callback": "Callback URL",
+      "enabled": "Enabled",
+      "autoProvision": "Auto-provision users",
+      "autoProvisionHint": "Create a console user when an enabled role mapping matches and the ID token has a verified email. No email auto-linking.",
+      "mappingHint": "Mappings can read any ID-token claim. `groups` is only one option: if the provider does not return it, map `email` with `eq` to the address that should receive this role. A missing claim is skipped; auto-provisioning still requires `email_verified=true` and no existing console account with that email.",
+      "useEmailMapping": "Use email mapping",
+      "allowPrivate": "Allow private network",
+      "allowPrivateHint": "Required for an internal IdP. Link-local/metadata addresses stay blocked.",
+      "allowInsecure": "Allow HTTP",
+      "allowInsecureHint": "Development only; requires private network.",
+      "roleMappings": "Role mappings",
+      "addMapping": "Add mapping",
+      "claim": "Claim",
+      "operator": "Operator",
+      "value": "Value",
+      "role": "Role",
+      "priority": "Priority",
+      "mappingSaved": "Role mapping saved",
+      "mappingDeleted": "Role mapping deleted",
+      "providerSaved": "Provider saved",
+      "providerCreated": "Provider created",
+      "providerDeleted": "Provider deleted",
+      "deleteProvider": "Delete provider",
+      "deleteProviderConfirm": "Delete this provider? Identities must be unlinked first.",
+      "noProviders": "No console OIDC providers yet",
+      "noProvidersHint": "Add one to let administrators sign in through an identity provider.",
+      "noMappings": "No role mappings yet",
+      "noMappingsHint": "Auto-provisioning requires at least one enabled mapping.",
+      "required": "Required",
+      "invalidOperator": "Invalid operator",
+      "invalidRole": "Invalid role",
+      "linkIdentity": "Link OIDC identity",
+      "unlink": "Unlink",
+      "identities": "OIDC identities",
+      "noIdentities": "No linked identities",
+      "linked": "Identity linked",
+      "unlinked": "Identity unlinked",
+      "linkProvider": "Choose provider",
+      "breakGlassBadge": "Break-glass",
+      "oidcBadge": "OIDC",
+      "localBadge": "Local",
+      "makeBreakGlass": "Make break-glass",
+      "clearBreakGlass": "Clear break-glass",
+      "breakGlassHint": "Only one local administrator can be the emergency account. It bypasses an OIDC-only policy.",
+      "autoProvisionCreateHint": "Save the provider first, then add a role mapping before enabling auto-provisioning."
     }
   },
   "challengeLevels": {

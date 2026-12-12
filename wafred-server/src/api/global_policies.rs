@@ -19,6 +19,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use wafred_proto::WafAutoBan;
 
 use crate::api::ai_crawl::{self, AiBotPolicyView, AiCrawlSettings};
 use crate::api::cache::{self, CacheTypePolicy};
@@ -525,17 +526,8 @@ async fn validate_proxy_trust_defaults(
     db: &DatabaseConnection,
     mut cfg: GlobalProxyTrustDefaults,
 ) -> Result<GlobalProxyTrustDefaults, ApiError> {
-    let header = cfg.trusted_header.trim().to_ascii_lowercase();
-    if !header.is_empty() && !trusted_header::is_valid(&header) {
-        return Err(ApiError::BadRequest(format!(
-            "unknown trusted header '{header}'"
-        )));
-    }
-    cfg.trusted_header = if header.is_empty() {
-        trusted_header::DEFAULT.to_string()
-    } else {
-        header
-    };
+    cfg.trusted_header = trusted_header::normalize(&cfg.trusted_header)
+        .map_err(ApiError::BadRequest)?;
     let mut ranges = Vec::with_capacity(cfg.trusted_proxy_ranges.len());
     for raw in &cfg.trusted_proxy_ranges {
         let Some(parsed) = crate::api::sites::parse_proxy_range(raw) else {
@@ -839,6 +831,7 @@ async fn set_waf_inherit(
                 monitor_stacks: Set(g.monitor_stacks.clone()),
                 monitor_managed_rules: Set(g.monitor_managed_rules.clone()),
                 body_stage_timeout_secs: Set(g.body_stage_timeout_secs),
+                auto_ban: Set(serde_json::json!(WafAutoBan::RECOMMENDED)),
                 inherit_global: Set(inherit),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1440,6 +1433,7 @@ pub(crate) async fn seed_new_site_inheritance(
         monitor_stacks: Set(w.monitor_stacks),
         monitor_managed_rules: Set(w.monitor_managed_rules),
         body_stage_timeout_secs: Set(w.body_stage_timeout_secs),
+        auto_ban: Set(serde_json::json!(WafAutoBan::RECOMMENDED)),
         inherit_global: Set(true),
         created_at: Set(now),
         updated_at: Set(now),
@@ -1697,6 +1691,7 @@ mod tests {
             monitor_managed_rules: Vec::new(),
             body_stage_timeout_secs: 30,
             inherit_global: false,
+            auto_ban: serde_json::json!(WafAutoBan::RECOMMENDED),
             created_at: now,
             updated_at: now,
         };
