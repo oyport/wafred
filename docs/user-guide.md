@@ -999,7 +999,11 @@ run during the request phase; response rules run during the response phase and
 can additionally match on `http.response.status`. The condition builder offers
 only fields valid for the chosen direction, and switching the direction clears
 conditions and operations that are not valid for it — the console tells you
-with a toast. `replace_body` is offered for response rules only.
+with a toast. `replace_body` is offered for response rules only; `redirect` is offered for
+request rules only. Rules are stored per site, so different sites already have
+independent rule sets. Within one site that serves multiple alternate domains,
+add a condition such as `http.host eq "old.example.com"` to scope a rule to one
+hostname.
 
 Operations (the console's types):
 
@@ -1010,6 +1014,7 @@ Operations (the console's types):
 | Regex replace path | request | Rewrite the path via a regex (`$1` / `${name}` capture groups in the replacement); **every match** is replaced |
 | Set / remove query param | request | Set or remove a query-string parameter |
 | Replace body | response | Replace text inside the response body (see below) |
+| Redirect | request | Answer with 301/302/307/308 and a `Location` header without contacting the origin |
 
 **Replace body** options:
 
@@ -1026,6 +1031,17 @@ Examples:
 - Remove `Server` header from responses: remove header `Server`
 - Drop a tracking parameter: remove query param `utm_source`
 - Swap a brand string in HTML responses: replace body, literal, `Acme Corp` → `WAFred`
+- Move one page: redirect, status 301, destination `/new-page`
+- Move a whole path with captures: redirect, status 301, regex source `^/old/(.*)$`, destination `https://new.example.com/$1`, preserve query on
+- Scope a redirect to one hostname: condition `http.host eq "old.example.com"`
+
+Redirect operations run after the WAF, challenge and access-control layers and
+before OIDC/cache/upstream; a matched redirect never reaches the origin. The
+destination must be an absolute `http(s)` URL or a path starting with `/`;
+`$1` capture groups and `${host}` / `${path}` interpolation are supported, and
+the original query can be preserved. A redirect whose destination equals the
+current URL is skipped to avoid a trivial self-loop. External destinations are
+an intentional open redirect and are administrator-only.
 
 ### Response Body Replacement
 
@@ -1374,25 +1390,32 @@ key. An explicitly configured secret always wins.
 
 ### Assigning sites to an agent
 
-By default an agent receives every site owned by its API key — the legacy
-behaviour, and the highest-memory mode. On a multi-site fleet, narrow it:
+By default an agent receives every site in the deployment — the highest-memory
+mode. On a multi-site fleet, narrow it:
 
 ```
 Agents → [agent] → Manage sites
 ```
 
-- **All sites** — the default; the agent carries every site its key owner has
-  and terminates TLS for all of them.
-- **Selected sites** — only the checked sites are pushed. The rule bundle,
-  certificate set and per-site caches then scale with the selection instead of
-  the whole account; an empty selection leaves the agent idle until assigned.
+- **All sites** — the default; the agent carries every site in the deployment
+  and terminates TLS for all of them. Sites with `target_tags` are the
+  exception: they still follow tag matching and only reach agents carrying a
+  matching tag.
+- **Selected sites** — only the checked sites are pushed (plus any
+  tag-targeted site matching the agent's tags). The rule bundle, certificate
+  set and per-site caches then scale with the selection instead of the whole
+  deployment; an empty selection leaves the agent idle until assigned.
   The selection is also the set of sites this node **terminates TLS** for:
   a site that is not selected presents no certificate on this node. The picker
   shows each site's HTTPS state (self-signed / trusted / pending) next to the
   checkbox, and the summary line counts the self-signed ones.
 
-The assignment is validated against the API key's owner and takes effect
-immediately for a connected agent; an offline node receives it on reconnect.
+Delivery is bound to the agent, not to the account that created the site:
+administrators may assign any site to any agent, and a site created by any
+console user is delivered to every all-scope agent. `sites.user_id` still
+controls which sites a non-admin console account can see; it no longer affects
+agent delivery. The assignment takes effect immediately for a connected agent;
+an offline node receives it on reconnect.
 The same setting is available as `PUT /api/v1/agents/{id}/sites`, and from the
 other direction: a site's **SSL** page lists every agent, shows which ones
 serve the site and toggles the assignment in place. The same card selects the
@@ -1980,7 +2003,7 @@ per bundle (sites reference them by key), raises the gRPC message limit to
 64 MiB and negotiates Zstd compression, so such a deployment still syncs. If a
 node cannot apply a bundle, the Agents page shows **Configuration not applied**
 with the expected and reported hashes, and the agent's log carries the reason.
-Agents older than 0.33.20 keep the legacy per-site group form and the previous
+Agents older than 1.0.8 keep the legacy per-site group form and the previous
 4 MiB client limit — upgrade them to get the compact bundle.
 
 ### Path Scopes for Access Restrictions

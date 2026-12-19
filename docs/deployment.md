@@ -461,6 +461,20 @@ and therefore no file key:
 | `MIMALLOC_ARENA_EAGER_COMMIT` | `0` (images, Compose, systemd) | Commit arena pages on demand to reduce idle memory usage |
 | `MIMALLOC_ALLOW_THP` | `0` (images, Compose, systemd) | Disable transparent huge pages for the WAFred process on Linux; leaves host-wide THP policy unchanged |
 
+
+For Docker Compose, set it in `.env` and keep the
+`WAFRED_PUBLIC_URL=${WAFRED_PUBLIC_URL:-}` entry in the service environment
+(the repository compose file already declares it). The value must be the
+browser-facing origin only — scheme, host and optional port, with no path or
+trailing slash. For a console reached at `https://waf.example.com`, set:
+
+```dotenv
+WAFRED_PUBLIC_URL=https://waf.example.com
+```
+
+Then recreate the container. The console OIDC provider dialog shows the
+resulting callback URL; register that exact URL at the identity provider.
+
 > **Passkeys need a secure context.** WebAuthn only works over HTTPS under a
 > hostname (or `localhost`), never plain `http://` or a bare IP. Behind a
 > TLS-terminating proxy set `WAFRED_PASSKEY_ORIGIN` to the public origin, and
@@ -632,9 +646,17 @@ parameter requires 0.32.17 or newer; on older binaries, point the SAN name at
 the control plane in `/etc/hosts` instead.
 
 Create the enrollment key from the console's **Nodes → Add node** flow (or
-`POST /api/v1/agents/enroll`); it returns the install command. Agent scope defaults to **All sites** owned by its API key. In **Agents → [node] → Site scope**, choose **Selected sites** to send only the sites that edge should serve. Keep the control plane dashboard site out of a separate edge’s selection; its loopback dashboard address is not available there.
+`POST /api/v1/agents/enroll`); it returns the install command. A generic
+**Settings → API Keys** key is also accepted. A new agent starts with
+`site_scope = "all"` and receives **every site in the deployment**; use the
+agent's **Manage sites** dialog to narrow it to selected sites, or target a
+site to tags with `target_tags`. Delivery is bound to the agent, not to the
+site creator. The control plane's own dashboard site (typically `waf.<domain>`
+with upstream `127.0.0.1:9080`) is included in the default scope; on an edge
+that loopback has no dashboard and the site returns 502, so assign the edge
+only the sites it should run (or exclude that site with tags).
 
-For ACME, the control plane must be **0.32.40 or newer**: that release syncs
+For ACME, use a current WAFred control plane. It syncs
 the PEMs issued by its embedded data plane into `site_certificates` and pushes
 them to the agents. An older control plane sends `acme_email` without a PEM,
 so each agent starts its own HTTP-01 order; the CA validation request reaches

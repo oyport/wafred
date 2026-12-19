@@ -2513,6 +2513,16 @@ function AboutCard() {
                   }}
                 />
               </p>
+              <a
+                href={WAFRED_SOURCE_PROJECT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1 inline-flex items-center gap-1 break-all text-sm text-brand hover:underline"
+              >
+                <GithubLogo size={16} aria-hidden="true" />
+                {WAFRED_SOURCE_PROJECT_URL}
+                <ArrowSquareOut size={14} aria-hidden="true" />
+              </a>
               <p className="mt-1">{t('pages.settings.aboutAttribution')}</p>
             </div>
 
