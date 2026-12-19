@@ -83,6 +83,14 @@ services:
       # it: WAFRED_TLS_SANS=waf.example.com
       - WAFRED_TLS_ENABLED=${WAFRED_TLS_ENABLED:-true}
       - WAFRED_TLS_SANS=${WAFRED_TLS_SANS:-}
+      # Console OIDC callback origin. This must be passed explicitly: compose
+      # only forwards the variables a service declares, so a value in .env
+      # alone would never reach the process. Example:
+      #   WAFRED_PUBLIC_URL=https://waf.example.com
+      - WAFRED_PUBLIC_URL=${WAFRED_PUBLIC_URL:-}
+      # Legacy fallback used by Passkey and console OIDC when PUBLIC_URL is
+      # unset. Prefer WAFRED_PUBLIC_URL for new deployments.
+      - WAFRED_PASSKEY_ORIGIN=${WAFRED_PASSKEY_ORIGIN:-}
       - WAFRED_HEARTBEAT_INTERVAL=${WAFRED_HEARTBEAT_INTERVAL:-15}
       # Opt into the Let's Encrypt staging CA for tests only. Empty/unset keeps
       # production; never set this on a real deployment.

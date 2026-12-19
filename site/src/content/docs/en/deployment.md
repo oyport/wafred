@@ -109,7 +109,7 @@ wafred agent
 
 Enrollment keys are created from the console (`POST /api/v1/agents/enroll` returns an install command). An empty `WAFRED_API_KEY` is only valid for loopback auto-registration in all-in-one mode.
 
-Agent scope defaults to **All sites** owned by its API key. In **Agents → [node] → Site scope**, choose **Selected sites** to send only the sites that edge should serve. Keep the control plane dashboard site out of a separate edge's selection; its loopback dashboard address is not available there.
+An agent defaults to `site_scope = "all"` and receives every site in the deployment; use the agent's **Manage sites** dialog (`selected`) or a site's `target_tags` to narrow the set. Delivery is bound to the agent, not to the site creator. The control plane's own dashboard site (typically `waf.<domain>` with upstream `127.0.0.1:9080`) is included in the default scope; on an edge that loopback has no dashboard and the site returns 502, so assign the edge only the sites it should run or exclude that site with tags.
 
 For ACME, the control plane must be **0.32.40 or newer** so the PEMs issued by its embedded data plane are synced into `site_certificates` and pushed to agents. An older control plane sends `acme_email` without a PEM, so each agent starts its own HTTP-01 order; the CA validation request reaches the host that owns port 80 (usually the control plane), not the agent, and fails. If the control plane cannot be upgraded yet, set `PINGAP_DISABLE_ACME=true` in the agent unit and upload certificates instead.
 

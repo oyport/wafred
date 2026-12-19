@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### WAFred 1.0.10 development
+
+- Update i18next and transitive frontend dependencies to resolve npm audit advisories.
+- Sync PingWAF v0.33.36 through v0.33.39 (7dc2d8d0). Add request redirects and merge HTTP/2 Cookie fields before forwarding.
+- Agent delivery now follows agent assignments and site tags across site creators. Review all-scope agents before rollout. Untagged sites are delivered to all such agents in the deployment.
+- Show the PingWAF source URL in Settings → About. Pass the public console URL and legacy Passkey origin through Compose.
+- Use WAFred version thresholds for compact IP groups (1.0.8), automatic bans and rule exceptions (1.0.9).
+
 ## [WAFred 1.0.9] - 2026-12-12
 
 ### Added

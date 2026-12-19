@@ -111,6 +111,15 @@ This is the release-feed path: it installs the **agent-only** build for
 `wafred-agent`. The opt-in `agent.auto_upgrade` remains the fleet path — it
 follows the control plane build, which is the full binary.
 
+> An agent defaults to `site_scope = "all"`, receiving every site in the
+> deployment; use the agent's **Manage sites** dialog (`selected`) or the
+> site's `target_tags` to narrow the set. Delivery is bound to the agent, not
+> to the site creator. The control plane must be a current WAFred release when it
+> is the ACME issuer, so issued PEMs are synced and pushed; otherwise each
+> agent starts its own HTTP-01 order and fails behind the control plane. See
+> [deployment.md → Edge Agent](deployment.md#edge-agent) for the CA,
+> `server_tls_name`, and `PINGAP_DISABLE_ACME` details.
+
 ## Global options
 
 `server` and `all-in-one` accept these options (the `agent` has its own set,
