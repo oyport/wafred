@@ -69,7 +69,7 @@ http = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
 nanoid = { workspace = true }
-nix = { version = "0.31.3", features = ["signal"] }
+nix = { version = "0.32.0", features = ["signal"] }
 pingap-acme = { workspace = true }
 pingap-cache = { workspace = true }
 pingap-certificate = { workspace = true }
@@ -450,14 +450,11 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 # new provider, a dropped `tls12`) now has to be a deliberate edit here
 # instead of silently reshaping this process's TLS stack.
 #
-# 0.23.46 is a floor, not a preference. It is the release that closes the
-# 2026-10 rustls advisories RUSTSEC-2026-0346/0347/0348/0349; RUSTSEC-2026-0285
-# was closed one release earlier, in 0.23.45. `Cargo.lock` already resolved
-# 0.23.46, so this changes nothing about the binary — it stops a *resolution*
-# that ignores the lock file (a fresh checkout without it, a vendored tree, a
-# downstream build) from selecting 0.23.45 or older, which the previous
-# `0.23.40` requirement allowed.
-rustls = { version = "0.23.46", default-features = false, features = [
+# Keep the minimum aligned with the tested lockfile. The 0.23.46 release
+# closed RUSTSEC-2026-0346/0347/0348/0349; RUSTSEC-2026-0285 was closed in
+# 0.23.45. The current floor also applies to downstream resolutions that
+# do not use this workspace's lockfile.
+rustls = { version = "0.23.48", default-features = false, features = [
     "aws_lc_rs",
     "logging",
     "prefer-post-quantum",
