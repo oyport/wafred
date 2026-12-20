@@ -2039,15 +2039,7 @@ async fn site_agent_ids_from<C: ConnectionTrait>(
     db: &C,
     site_id: Uuid,
 ) -> Result<Vec<Uuid>, DbErr> {
-    let rows = agent::Entity::find().all(db).await?;
-    let mut ids = Vec::new();
-    for row in rows {
-        let visible = crate::grpc::agent_visible_site_ids(db, &row).await?;
-        if visible.contains(&site_id) {
-            ids.push(row.id);
-        }
-    }
-    Ok(ids)
+    crate::grpc::agents_serving_site_map(db, site_id).await
 }
 
 pub(crate) async fn site_agent_ids(
@@ -3275,11 +3267,10 @@ async fn clone_site(
         .await?;
     // Capability gate: the clone copies the source's configuration, so it is
     // the *source* site's fleet that has to be able to execute it. Judging the
-    // clone instead looked safer but was wrong twice over: a brand-new site has
-    // no agent bound to it yet (`agent_visible_site_ids` finds none until an
-    // unbound agent's owner match kicks in), so the gate either passes
-    // vacuously or — when the owner's fleet is old — blocks a clone whose rows
-    // would in fact land on the very same agents that run the source.
+    // clone instead looked safer but was wrong twice over: the clone starts
+    // with no explicit assignment, so a selected fleet would make the gate
+    // pass vacuously, while a global fleet would judge the clone against
+    // agents that already run the source. The rows land on the same agents.
     for row in &source_exceptions {
         capabilities::ensure_path_exception_supported(
             &txn,
@@ -3773,16 +3764,12 @@ async fn remove(
         binding.http_port.is_some_and(|port| port != 80)
             || binding.https_port.is_some_and(|port| port != 443)
     });
-    let affected_agents = if removed_custom_listener {
-        site_agent_ids_from(&txn, id).await?
-    } else {
-        Vec::new()
-    };
+    let affected_agents = site_agent_ids_from(&txn, id).await?;
     site::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
 
     tracing::info!(%id, owner = %current.id, "site deleted");
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    crate::grpc::notify_site_deleted(&state, id, &affected_agents).await;
     if removed_custom_listener {
         restart_agent_ids(
             &state,

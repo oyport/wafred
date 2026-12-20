@@ -57,6 +57,10 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
 - **生成 `WAFRED_SECRET_KEY`**：二进制安装器写入 `/etc/wafred/wafred.env`（`0600`，属主 `wafred`，systemd 通过 `EnvironmentFile=-/etc/wafred/wafred.env` 读取）；Compose 安装器写入 `.env`（`0600`），并在升级时保留。静默轮换会使已加密的渠道/AI/备份凭据无法解密。
 - **不删数据卷**：Compose 安装器保留 `wafred-postgres-data`/`wafred-data`/`wafred-certs`；清理主机磁盘只能显式运行 `scripts/sweep-host-storage.sh --prune-volumes`。
 - **旧版本文件提示**：从旧 release tag 下载的 Compose 文件可能没有 `WAFRED_SECRET_KEY` 透传。请升级到包含该设置的版本，避免密钥未加载时保存敏感凭据。
+- **Agent 站点范围**：新建 agent 默认 `site_scope = "all"`，会收到**部署内的全部站点**；可在 agent 的
+  **管理站点** 中改为 `selected` 指定站点，或在站点上配置 `target_tags` 按标签下发。下发只和 agent 绑定，
+  不再按站点创建者过滤。控制面自身的控制台站点（通常上游为 `127.0.0.1:9080`）也在默认范围内，边缘节点上
+  该回环地址没有控制台，站点会 502，因此应只给边缘分配它需要运行的站点，或用标签排除该站点。
 
 ## 5. 关键环境变量
 
