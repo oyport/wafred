@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-### WAFred 1.0.10 development
+## [WAFred 1.0.10] - 2026-12-20
 
 - Update i18next and transitive frontend dependencies to resolve npm audit advisories.
+- Update Rust dependencies, including rustls and nix, and align the lockfile with the workspace requirements.
+- Pin release and profiling builds to the published Rust 1.100.1 patch release.
 - Sync PingWAF v0.33.36 through v0.33.39 (7dc2d8d0). Add request redirects and merge HTTP/2 Cookie fields before forwarding.
 - Agent delivery now follows agent assignments and site tags across site creators. Review all-scope agents before rollout. Untagged sites are delivered to all such agents in the deployment.
 - Show the PingWAF source URL in Settings → About. Pass the public console URL and legacy Passkey origin through Compose.
